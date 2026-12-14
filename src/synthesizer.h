@@ -61,6 +61,7 @@ public:
     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
     Voice load_voice(const std::string & path) const;
     Voice voice_from_latent(const std::vector<float> & latent) const;
+    void release_speaker_encoder() { speaker_.reset(); }
 
     struct Result {
         std::vector<float> samples;
@@ -72,6 +73,7 @@ public:
 
     /** The speech of `r` in `voice`; a request the runtime would refuse throws RequestError naming the option. */
     Result synthesize(const Request & r, const Voice & voice);
+    void release_buffers() { codec_.release_buffers(); }
 
     int sample_rate() const { return codec_.sample_rate(); }
     bool meanflow() const { return dit_.meanflow(); }
@@ -84,8 +86,9 @@ public:
 
 private:
     const Gguf & m_;
+    const Kernels & k_;
     TextEncoder text_;
-    SpeakerEncoder speaker_;
+    mutable std::optional<SpeakerEncoder> speaker_;
     Duration duration_;
     Dit dit_;
     Sampler sampler_;

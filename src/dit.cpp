@@ -36,7 +36,7 @@ const char * const kSectionWeights[] = {"text", "text", "speaker", "speaker", "c
 
 }  // namespace
 
-Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, kernels.precision) {
+Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep) {
     const std::string flow = m_.str("irodori-tts.flow");
     if (flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
     meanflow_ = flow == "meanflow";
@@ -64,6 +64,8 @@ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), 
         for (const char * w : {"attn_k_caption", "attn_v_caption", "attn_k_style", "attn_v_style"}) {
             if (m_.has_tensor(b + w)) linears_.add(b + w);
         }
+        linears_.add_norm(b + "q_norm");
+        linears_.add_norm(b + "k_norm");
         for (const char * ada : {"attn_ada", "ffn_ada"}) {
             for (const char * part : {"shift", "scale", "gate"}) {
                 const std::string p = b + ada + "." + part;
@@ -72,6 +74,7 @@ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), 
             }
         }
     }
+    linears_.add_norm("dit.out_norm");
 }
 
 std::vector<float> Dit::condition(float t, float delta) const {
@@ -139,7 +142,7 @@ Dit::Prepared Dit::prepare(const Conditions & c) const {
     const int64_t head_dim = dim_ / heads_;
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
-        const float * k_norm = m_.tensor(b + "k_norm").f32();
+        const float * k_norm = linears_.norm(b + "k_norm").data();
         Prepared::Block block;
         for (int s = 0; s < Prepared::Sections; s++) {
             const int64_t n = tokens[s];
@@ -193,14 +196,14 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
             }
         }
     };
+    std::vector<float> h;
     auto modulate = [&](const std::vector<float> & x, const std::vector<float> & shift, const std::vector<float> & scl) {
-        std::vector<float> h = x;
+        h = x;
         rows([&](int64_t r) {
             float * hr = &h[(size_t) (r * dim_)];
             rms_norm(hr, 1, dim_, eps_);
             for (int64_t i = 0; i < dim_; i++) hr[i] = hr[i] * (scl[(size_t) i] + 1.0f) + shift[(size_t) i];
         });
-        return h;
     };
     auto add_gated = [&](std::vector<float> & x, const std::vector<float> & d, const std::vector<float> & gate) {
         rows([&](int64_t r) {
@@ -222,23 +225,32 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
 
     std::vector<float> x0 = linears_.apply("dit.in_proj.weight", x_in, s), x((size_t) (rows_all * dim_));
     for (int64_t b = 0; b < nb; b++) std::copy(x0.begin(), x0.end(), x.begin() + b * s * dim_);
-    std::vector<float> keys, values, y((size_t) (rows_all * dim_));
+    // The blocks have the same widths. Reuse their outputs for this step, including the query storage
+    // for the gate and projections once attention has consumed the queries.
+    std::vector<float> q, k, v, a, u;
+    std::vector<float> branch_keys, branch_values, y((size_t) (rows_all * dim_));
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
         const Modulation & m = mods[(size_t) i];
         const Prepared::Block & pb = p.blocks[(size_t) i];
-        std::vector<float> h = modulate(x, m.attn_shift, m.attn_scale);
-        std::vector<float> q = linears_.apply(b + "attn_q", h, rows_all), k = linears_.apply(b + "attn_k", h, rows_all);
-        const std::vector<float> v = linears_.apply(b + "attn_v", h, rows_all);
-        const float * q_norm = m_.tensor(b + "q_norm").f32(), * k_norm = m_.tensor(b + "k_norm").f32();
+        modulate(x, m.attn_shift, m.attn_scale);
+        linears_.apply_into(b + "attn_q", h, rows_all, q);
+        linears_.apply_into(b + "attn_k", h, rows_all, k);
+        linears_.apply_into(b + "attn_v", h, rows_all, v);
+        const float * q_norm = linears_.norm(b + "q_norm").data(), * k_norm = linears_.norm(b + "k_norm").data();
         rows([&](int64_t r) {
             heads_of(&q[(size_t) (r * dim_)], r % s, q_norm);
             heads_of(&k[(size_t) (r * dim_)], r % s, k_norm);
         });
         const bool scaling = i < scale.layers && scale.factor != 1;
         for (int64_t br = 0; br < nb; br++) {
-            keys.assign(k.begin() + br * s * dim_, k.begin() + (br + 1) * s * dim_);
-            values.assign(v.begin() + br * s * dim_, v.begin() + (br + 1) * s * dim_);
+            // With a single branch the latent already starts at row zero. Append its conditions in place.
+            auto & keys = nb == 1 ? k : branch_keys;
+            auto & values = nb == 1 ? v : branch_values;
+            if (nb > 1) {
+                keys.assign(k.begin() + br * s * dim_, k.begin() + (br + 1) * s * dim_);
+                values.assign(v.begin() + br * s * dim_, v.begin() + (br + 1) * s * dim_);
+            }
             for (int section : sections[(size_t) br]) {
                 const size_t from = keys.size();
                 keys.insert(keys.end(), pb.k[section].begin(), pb.k[section].end());
@@ -254,18 +266,21 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
             k_.attention(&q[(size_t) (br * s * dim_)], s, keys.data(), values.data(), (int64_t) keys.size() / dim_, heads_, head_dim,
                          attention_scale, &y[(size_t) (br * s * dim_)]);
         }
-        const std::vector<float> g = linears_.apply(b + "attn_gate", h, rows_all);
-        k_.sigmoid_gate(y.data(), g.data(), (int64_t) y.size());
-        add_gated(x, linears_.apply(b + "attn_o", y, rows_all), m.attn_gate);
+        auto & projection = q;
+        linears_.apply_into(b + "attn_gate", h, rows_all, projection);
+        k_.sigmoid_gate(y.data(), projection.data(), (int64_t) y.size());
+        linears_.apply_into(b + "attn_o", y, rows_all, projection);
+        add_gated(x, projection, m.attn_gate);
 
-        h = modulate(x, m.ffn_shift, m.ffn_scale);
-        std::vector<float> a = linears_.apply(b + "ffn_gate", h, rows_all);
-        const std::vector<float> u = linears_.apply(b + "ffn_up", h, rows_all);
+        modulate(x, m.ffn_shift, m.ffn_scale);
+        linears_.apply_into(b + "ffn_gate", h, rows_all, a);
+        linears_.apply_into(b + "ffn_up", h, rows_all, u);
         k_.swiglu(a.data(), u.data(), (int64_t) a.size());
-        add_gated(x, linears_.apply(b + "ffn_down", a, rows_all), m.ffn_gate);
+        linears_.apply_into(b + "ffn_down", a, rows_all, projection);
+        add_gated(x, projection, m.ffn_gate);
         if (block) block((int) i, x);
     }
-    const float * out_norm = m_.tensor("dit.out_norm").f32();
+    const float * out_norm = linears_.norm("dit.out_norm").data();
     rows([&](int64_t r) {
         float * xr = &x[(size_t) (r * dim_)];
         rms_norm(xr, 1, dim_, eps_);

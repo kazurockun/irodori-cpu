@@ -31,12 +31,17 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
     add_conv("codec.dec.conv_in");
     for (size_t b = 0; b < rates_.size(); b++) {
         const std::string blk = "codec.dec.blk." + std::to_string(b);
+        add_snake(blk + ".snake");
         add_conv(blk + ".up");
         for (int j = 0; j < kResidualUnits; j++) {
-            add_conv(blk + ".res." + std::to_string(j) + ".conv1");
-            add_conv(blk + ".res." + std::to_string(j) + ".conv2");
+            const std::string res = blk + ".res." + std::to_string(j);
+            add_snake(res + ".snake1");
+            add_conv(res + ".conv1");
+            add_snake(res + ".snake2");
+            add_conv(res + ".conv2");
         }
     }
+    add_snake("codec.dec.out_snake");
     add_conv("codec.dec.conv_out");
 
     // From the last layer to the first, the samples beyond a frame's own that a layer's output depends on: a convolution
@@ -54,6 +59,18 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
     reach_ = (int) (reach + (conv("codec.dec.conv_in").k - 1) / 2 + (conv("codec.dec.in_proj").k - 1) / 2);
 }
 
+const float * Codec::parameter(const std::string & name) {
+    const Tensor & t = m_.tensor(name);
+    auto & p = parameters_[name];
+    p.assign(t.f32(), t.f32() + t.elements());
+    return p.data();
+}
+
+void Codec::add_snake(const std::string & name) {
+    parameter(name + ".alpha");
+    parameter(name + ".inv_alpha");
+}
+
 void Codec::add_conv(const std::string & name) {
     const Tensor & w = m_.tensor(name + ".weight");
     if (w.ne.size() != 3) throw std::runtime_error(name + ".weight is not [in, out, k]");
@@ -61,8 +78,9 @@ void Codec::add_conv(const std::string & name) {
     c.in = w.ne[0];
     c.out = w.ne[1];
     c.k = w.ne[2];
-    c.bias = m_.tensor(name + ".bias").f32();
     k_.pack({w.type, w.data, c.in, c.out, c.k}, format_for(k_.precision, w.type, name + ".weight"), c.w);
+    if (c.w.values != w.data) m_.release(w);
+    c.bias = parameter(name + ".bias");
 }
 
 const Codec::Conv & Codec::conv(const std::string & name) const {
@@ -72,7 +90,13 @@ const Codec::Conv & Codec::conv(const std::string & name) const {
 }
 
 Snake Codec::snake(const std::string & name) const {
-    return {m_.tensor(name + ".alpha").f32(), m_.tensor(name + ".inv_alpha").f32()};
+    return {parameters_.at(name + ".alpha").data(), parameters_.at(name + ".inv_alpha").data()};
+}
+
+void Codec::release_buffers() {
+    for (auto & b : buffers_) b.reset();
+    kept_ = 0;
+    if (k_.release_scratch) k_.release_scratch();
 }
 
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {

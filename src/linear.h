@@ -13,13 +13,20 @@ namespace irodori {
 /** A model's linear layers, each packed once for the kernels at their precision and applied to rows of activations. */
 class Linears {
 public:
-    Linears(const Gguf & model, const Kernels & kernels, Precision precision) : m_(model), k_(kernels), precision_(precision) {}
+    enum class Use { Once, EachStep };
+    Linears(const Gguf & model, const Kernels & kernels, Use use) : m_(model), k_(kernels), use_(use) {}
 
     /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
     void add(const std::string & weight, const std::string & bias = "");
 
+    void add_norm(const std::string & name);
+    const std::vector<float> & norm(const std::string & name) const { return norms_.at(name); }
+
     /** y[rows, out] = x[rows, in] W^T + bias, for the layer added by its weight's name. */
     std::vector<float> apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const;
+
+    /** Reuse y across layers. It must be separate from x, since every output tile reads x. */
+    void apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const;
 
     int64_t out(const std::string & weight) const { return get(weight).out; }
 
@@ -33,8 +40,9 @@ private:
 
     const Gguf & m_;
     const Kernels & k_;
-    Precision precision_;
+    Use use_;
     std::map<std::string, Layer> layers_;
+    std::map<std::string, std::vector<float>> norms_;
 };
 
 std::vector<float> to_f32(const Tensor & t);

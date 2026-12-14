@@ -12,15 +12,18 @@
 // Messages about the run go to stderr.
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iostream>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include "error.h"
 #include "models.h"
@@ -130,17 +133,49 @@ std::string error_line(const std::string & id, const std::string & code, const s
            "\",\"option\":" + (option.empty() ? std::string("null") : json_string(option)) + ",\"message\":" + json_string(message) + "}}";
 }
 
+// poll cannot see bytes already buffered by getline. Keep the rest of a read here so that queued requests
+// never wait for the idle timeout, even if several lines arrive together.
+bool read_request(std::string & pending, std::string & line, Synthesizer & synth) {
+    int timeout = 2000;
+    line.clear();
+    for (;;) {
+        const size_t end = pending.find('\n');
+        if (end != std::string::npos) {
+            line.append(pending, 0, end);
+            pending.erase(0, end + 1);
+            return true;
+        }
+        line += pending;
+        pending.clear();
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        const int ready = poll(&input, 1, timeout);
+        if (ready == 0) {
+            synth.release_buffers();
+            timeout = -1;
+            continue;
+        }
+        char bytes[8192];
+        const ssize_t n = ready < 0 ? -1 : read(STDIN_FILENO, bytes, sizeof bytes);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) throw std::runtime_error("cannot read a request from stdin");
+        if (!n) return !line.empty();
+        pending.assign(bytes, (size_t) n);
+    }
+}
+
 int worker(const CommandLine & o, Synthesizer & synth, const Options & options, const Gguf & model) {
     const Values defaults = flag_values(o, options);
     std::map<std::string, Voice> voices;
     voices["none"] = Voice{};
     for (const auto & [name, path] : o.voices) voices[name] = synth.load_voice(path);
+    synth.release_speaker_encoder();
     std::string names;
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
     say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
         ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "]}}");
     std::random_device device;
-    for (std::string line; std::getline(std::cin, line);) {
+    std::string pending, line;
+    while (read_request(pending, line, synth)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::string id;
         try {
@@ -198,6 +233,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
 int say_command(const CommandLine & o, Synthesizer & synth, const Options & options) {
     if (o.text.empty() || o.out.empty()) throw std::runtime_error("say needs --text and -o");
     const Voice voice = o.voice.empty() || o.voice == "none" ? Voice{} : synth.load_voice(o.voice);
+    synth.release_speaker_encoder();
     const Request r = options.request(o.text, flag_values(o, options), 0);
     const Synthesizer::Result result = synth.synthesize(r, voice);
     write_wav(o.out, result.samples, synth.sample_rate());

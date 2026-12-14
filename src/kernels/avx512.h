@@ -17,6 +17,8 @@ inline int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }
 inline int64_t even(int64_t in) { return (in + 1) / 2 * 2; }
 
 void pack(const Source & w, Format format, Packed & p);
+void expand_q8(const Packed & w, int64_t tile, uint16_t * out);
+void release_scratch();
 
 void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y);
 void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y);
@@ -45,13 +47,16 @@ inline __m512 sin2_ps(__m512 x) {
     return _mm512_mask_sub_ps(s2, _mm512_test_epi32_mask(q, _mm512_set1_epi32(1)), _mm512_set1_ps(1.0f), s2);
 }
 
+inline __m512 snake_ps(__m512 v, __m512 alpha, __m512 inv_alpha) {
+    return _mm512_fmadd_ps(sin2_ps(_mm512_mul_ps(v, alpha)), inv_alpha, v);
+}
+
 /** y[c] = the snake of x[c]; y may be x. */
 inline void snake_row(const float * x, float * y, int64_t c, const Snake & s) {
     for (int64_t i = 0; i < c; i += 16) {
         const __mmask16 m = c - i >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << (c - i)) - 1);
         const __m512 v = _mm512_maskz_loadu_ps(m, x + i);
-        const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
-        _mm512_mask_storeu_ps(y + i, m, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
+        _mm512_mask_storeu_ps(y + i, m, snake_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i), _mm512_maskz_loadu_ps(m, s.inv_alpha + i)));
     }
 }
 

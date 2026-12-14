@@ -51,11 +51,8 @@ public:
     std::vector<int64_t> ints(const std::string & key) const;
     bool boolean(const std::string & key) const;
 
-    /**
-     * Lets the system drop the file's pages from memory, once the weights that were copied for the kernels no longer
-     * need them; a tensor read later is read from the file again.
-     */
-    void release() const;
+    /** Drop the mapping's pages of a weight once the kernels have their own copy. */
+    void release(const Tensor & t) const;
 
     /** Has a fault in the tensor read only its own pages from the file, for a tensor read a few rows at a time. */
     void read_rows_only(const Tensor & t) const;

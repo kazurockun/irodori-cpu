@@ -36,7 +36,7 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
 }  // namespace
 
 Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
-    : m_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
+    : m_(model), k_(kernels), text_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
       codec_(model, kernels) {
     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
     tail_.window = (int) m_.u64("irodori-tts.tail.window");
@@ -52,15 +52,13 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
         style_max_tokens_ = (int64_t) m_.u64("irodori-tts.style.max_tokens");
     }
     if (!m_.boolean("irodori-tts.duration.null_speaker")) throw std::runtime_error("the model has no null speaker, which the voice none speaks with");
-    // The packed copies hold the weights now. Kept, the file's pages raised the worker's peak resident memory to
-    // 4.33 GiB with a model file of 1.92 GB (development machine, 2026-12-10), against Muse's 5.5 GiB in all.
-    m_.release();
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
     Voice v;
-    v.speaker = speaker_.encode(latent);
-    v.tokens = (int64_t) v.speaker.size() / speaker_.dim();
+    if (!speaker_) speaker_.emplace(m_, k_);
+    v.speaker = speaker_->encode(latent);
+    v.tokens = (int64_t) v.speaker.size() / speaker_->dim();
     return v;
 }
 
@@ -71,7 +69,7 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     }
     if (file.str("irodori-tts-voice.source") == "embedding") {
         const Tensor & t = file.tensor("speaker");
-        if (t.ne[0] != speaker_.dim()) throw std::runtime_error(path + "'s speaker condition does not fit the model");
+        if (t.ne[0] != (int64_t) m_.u64("irodori-tts.speaker.dim")) throw std::runtime_error(path + "'s speaker condition does not fit the model");
         Voice v;
         v.speaker.assign(t.f32(), t.f32() + t.elements());
         v.tokens = t.ne[1];
