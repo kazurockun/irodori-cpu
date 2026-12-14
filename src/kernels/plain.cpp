@@ -41,6 +41,7 @@ int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }
 // The file's layout, [tap][out][in], read in place for F32 and F16 weights; F16 from Q8_0, BF16 and int8 copied so,
 // int8's rows padded with zeros to whole blocks, a scale each.
 void pack(const Source & w, Format format, Packed & p) {
+    if (format == Format::Q8_0) format = Format::F16;
     p.format = format;
     p.in = w.in;
     p.out = w.out;

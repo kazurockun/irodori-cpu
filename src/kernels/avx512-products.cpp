@@ -89,6 +89,29 @@ private:
 thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
 thread_local Scratch<float> t_scales[2];
+thread_local Scratch<float> t_snake;
+
+void store_int8(uint8_t * dst, __m512 v, __m512 inverse) {
+    // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
+    const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_xor_si128(_mm512_cvtepi32_epi8(q), _mm_set1_epi8((char) 0x80)));
+}
+
+// The last two decoder blocks have just 6 and 12 vectors per row. Keep the snake's values until the
+// row maximum is known, sparing a store and two reads of each float.
+template <int N> void snake_int8(const float * x, const Snake & s, uint8_t * dst, float * scale) {
+    static_assert(N % kBlock == 0);
+    __m512 v[N / 16];
+    __m512 most = _mm512_setzero_ps();
+    UNROLL for (int j = 0; j < N / 16; j++) {
+        v[j] = snake_ps(_mm512_loadu_ps(x + 16 * j), _mm512_loadu_ps(s.alpha + 16 * j), _mm512_loadu_ps(s.inv_alpha + 16 * j));
+        most = _mm512_max_ps(most, _mm512_abs_ps(v[j]));
+    }
+    const float m = _mm512_reduce_max_ps(most);
+    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
+    *scale = m / 127.0f;
+    UNROLL for (int j = 0; j < N / 16; j++) store_int8(dst + 16 * j, v[j], inverse);
+}
 
 /**
  * A row of a product's input in the weight's format, by the same rounding as numeric.h's, so that the plain kernels
@@ -108,17 +131,20 @@ void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8
     for (int64_t i = 0; i < in; i += 16) most = _mm512_max_ps(most, _mm512_abs_ps(_mm512_maskz_loadu_ps(lanes(in - i), xr + i)));
     const float m = _mm512_reduce_max_ps(most);
     const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
-    // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
-    const __m128i offset = _mm_set1_epi8((char) 0x80);
     for (int64_t i = 0; i < blocks(in) * kBlock; i += 16) {
-        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - i), xr + i);
-        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
+        store_int8(u8 + i, _mm512_maskz_loadu_ps(lanes(in - i), xr + i), inverse);
     }
     *scale = m / 127.0f;
 }
 
 bool rounds_input(const Packed & w) { return w.format == Format::BF16 || w.format == Format::Int8; }
+
+void snake_and_round(const Packed & w, const float * x, const Snake & s, float * tmp, uint16_t * bf16, uint8_t * u8, float * scale) {
+    if (u8 && w.in == 96) return snake_int8<96>(x, s, u8, scale);
+    if (u8 && w.in == 192) return snake_int8<192>(x, s, u8, scale);
+    snake_row(x, tmp, w.in, s);
+    if (rounds_input(w)) round_row(w, tmp, bf16, u8, scale);
+}
 
 /**
  * The input of a product in the weight's format: float32 as given, or each row by round_row(). With `pre`, of the
@@ -150,24 +176,27 @@ struct Input {
         *this = Input(w, t, 0);
         const int64_t in = w.in;
         parallel_for((t + kChunk - 1) / kChunk, [&](int64_t c) {
-            // Row r's snake goes through the chunk's buffer.
-            const std::unique_ptr<float[]> snaked(pre ? new float[(size_t) in] : nullptr);
+            float * tmp = pre ? t_snake.get(in) : nullptr;
             for (int64_t r = c * kChunk; r < std::min(t, (c + 1) * kChunk); r++) {
-                if (pre) snake_row(x_in + r * in, snaked.get(), in, *pre);
-                round(w, r, pre ? snaked.get() : x_in + r * in);
+                round(w, r, x_in + r * in, pre, tmp);
             }
         });
     }
 
     /** Row r from the values xr. */
-    void round(const Packed & w, int64_t r, const float * xr) const {
-        round_row(w, xr, bf16 ? bf16 + r * row : nullptr, u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
+    void round(const Packed & w, int64_t r, const float * xr, const Snake * pre, float * tmp) const {
+        uint16_t * b = bf16 ? bf16 + r * row : nullptr;
+        uint8_t * q = u8 ? u8 + r * row : nullptr;
+        float * d = scales ? scales + r : nullptr;
+        if (pre) snake_and_round(w, xr, *pre, tmp, b, q, d);
+        else round_row(w, xr, b, q, d);
     }
 };
 
 int64_t row_bytes(const Packed & w) {
     switch (w.format) {
         case Format::F32: return w.in * 4;
+        case Format::Q8_0:
         case Format::F16: return w.in * 4;  // its input is float32
         case Format::BF16: return even(w.in) * 2;
         case Format::Int8: return blocks(w.in) * kBlock;
@@ -184,7 +213,7 @@ template <int64_t R> void term_rows(const Term & term, int64_t r0, int64_t nr, i
     }
 }
 
-template <Format F> void tile(const Product & p, int64_t r0, int64_t nr, int64_t t, const void * zeros) {
+template <Format F> void tile(const Product & p, int64_t r0, int64_t nr, int64_t t, const void * zeros, const uint16_t * panel = nullptr) {
     const Packed & w = *p.w;
     const int64_t cols = std::min<int64_t>(kCols, w.out - t * kCols), ot = tiles(w.out);
     const __mmask16 m0 = lanes(cols), m1 = lanes(cols - 16);
@@ -212,11 +241,13 @@ template <Format F> void tile(const Product & p, int64_t r0, int64_t nr, int64_t
                 }
             }
         } else {
-            using W = std::conditional_t<F == Format::F16, uint16_t, float>;
-            const W * wp = static_cast<const W *>(w.values) + (term.tap * ot + t) * row * kCols;
+            using W = std::conditional_t<F == Format::F32, float, uint16_t>;
+            const W * wp;
+            if constexpr (F == Format::Q8_0) wp = panel;
+            else wp = static_cast<const W *>(w.values) + (term.tap * ot + t) * row * kCols;
             for (int64_t i = 0; i < row; i++) {
                 __m512 w0, w1;
-                if constexpr (F == Format::F16) {
+                if constexpr (F == Format::F16 || F == Format::Q8_0) {
                     w0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(wp + i * kCols)));
                     w1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(wp + i * kCols + 16)));
                 } else {
@@ -305,6 +336,13 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
     const Format f = p.w->format;
     const int64_t rows = f == Format::Int8 ? kRows8 : kRows;
     for (int64_t t = t_begin; t < t_end; t++) {
+        uint16_t * panel = nullptr;
+        if (f == Format::Q8_0) {
+            // Expand a single tile for all its rows, preserving the F16 product and its order of sums.
+            thread_local Scratch<uint16_t> expanded;
+            panel = expanded.get(p.w->in * kCols);
+            expand_q8(*p.w, t, panel);
+        }
         for (int64_t r = r_begin; r < r_end; r += rows) {
             const int64_t nr = std::min(rows, r_end - r);
             switch (f) {
@@ -312,6 +350,7 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
                 case Format::F16: tile<Format::F16>(p, r, nr, t, zeros); break;
                 case Format::BF16: tile<Format::BF16>(p, r, nr, t, zeros); break;
                 case Format::Int8: tile_int8(p, r, nr, t, zeros, zero_scale); break;
+                case Format::Q8_0: tile<Format::Q8_0>(p, r, nr, t, zeros, panel); break;
             }
         }
     }
@@ -398,10 +437,8 @@ void unit(float * x, int64_t t, const ResidualUnit & u, const Input & in, const 
         float * snaked = t_unit_x.get(kChunk * std::max(mid, c));
         for (int64_t i = 0; i < n; i++) {
             float * s = snaked + i * mid;
-            snake_row(q1.y + i * mid, s, mid, u.snake2);
-            if (!rounds_input(w2)) continue;
-            round_row(w2, s, bf16 ? bf16 + i * even(mid) : nullptr, u8 ? u8 + i * nb * kBlock : nullptr,
-                      scales ? scales + i : nullptr);
+            snake_and_round(w2, q1.y + i * mid, u.snake2, s, bf16 ? bf16 + i * even(mid) : nullptr,
+                            u8 ? u8 + i * nb * kBlock : nullptr, scales ? scales + i : nullptr);
         }
         const void * x2 = bf16 ? (const void *) bf16 : u8 ? (const void *) u8 : (const void *) snaked;
         float * a = t_unit_a.get(kChunk * c);
@@ -414,8 +451,7 @@ void unit(float * x, int64_t t, const ResidualUnit & u, const Input & in, const 
         }
         if (!next) return;
         for (int64_t i = 0; i < n; i++) {
-            snake_row(xr + i * c, snaked, c, next->snake1);
-            after.round(*next->conv1, r0 + i, snaked);
+            after.round(*next->conv1, r0 + i, xr + i * c, &next->snake1, snaked);
         }
     });
 }
@@ -461,6 +497,12 @@ void convolve_transposed(const float * x, int64_t t, const Packed & w, const flo
 }
 
 }  // namespace
+
+void release_scratch() {
+    for (auto & a : t_bf16) a = {};
+    for (auto & a : t_u8) a = {};
+    for (auto & a : t_scales) a = {};
+}
 
 void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) {
     convolve(x, t, w, bias, dilation, y, nullptr);

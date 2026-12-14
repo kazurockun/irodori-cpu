@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -15,6 +16,33 @@ namespace irodori {
 namespace avx512 {
 
 namespace {
+
+// One block of 32 inputs across a tile of output channels. Store the original scales and bytes, transposed
+// so that a vector of 16 adjacent outputs can be expanded at once.
+struct Panel {
+    uint16_t d[kCols];
+    int8_t q[kQ8Block][kCols];
+};
+
+void pack_q8(const Source & w, Packed & p) {
+    if (w.type != DType::Q8_0 || w.k != 1 || w.in % kQ8Block) throw std::logic_error("expected a Q8_0 linear layer");
+    const int64_t nb = w.in / kQ8Block;
+    const auto * src = static_cast<const Q8Block *>(w.data);
+    p.store.resize((size_t) (tiles(w.out) * nb) * sizeof(Panel));
+    parallel_for(tiles(w.out), [&](int64_t tile) {
+        const int64_t first = tile * kCols, cols = std::min(kCols, w.out - first);
+        for (int64_t j = 0; j < nb; j++) {
+            Panel panel{};
+            for (int64_t o = 0; o < cols; o++) {
+                const Q8Block & b = src[(first + o) * nb + j];
+                panel.d[o] = b.d;
+                for (int64_t i = 0; i < kQ8Block; i++) panel.q[i][o] = b.q[i];
+            }
+            std::memcpy(p.store.data() + (tile * nb + j) * sizeof(Panel), &panel, sizeof(Panel));
+        }
+    });
+    p.values = p.store.data();
+}
 
 // Widening half precision is exact, so vcvtph2ps gives f16_to_f32's values.
 void source_row(const Source & w, int64_t tap, int64_t o, float * row) {
@@ -60,6 +88,26 @@ float quantize_row(const float * v, int64_t n, int8_t * q, int32_t * sum) {
 
 }  // namespace
 
+void expand_q8(const Packed & w, int64_t tile, uint16_t * out) {
+    const int64_t nb = w.in / kQ8Block;
+    for (int64_t j = 0; j < nb; j++) {
+        const uint8_t * panel = w.store.data() + (tile * nb + j) * sizeof(Panel);
+        __m512 scales[kCols / 16];
+        for (int64_t o = 0; o < kCols; o += 16) {
+            scales[o / 16] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(panel + sizeof(uint16_t) * o)));
+        }
+        for (int64_t i = 0; i < kQ8Block; i++) {
+            const uint8_t * row = panel + offsetof(Panel, q) + i * kCols;
+            for (int64_t o = 0; o < kCols; o += 16) {
+                const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + o));
+                const __m512 v = _mm512_mul_ps(scales[o / 16], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + (j * kQ8Block + i) * kCols + o),
+                                    _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+            }
+        }
+    }
+}
+
 /*
  * The layouts, so that a tile reads its weights in order, the channels past `out` zero:
  *   F32 and F16: [tap][tile][in][32];
@@ -75,6 +123,7 @@ void pack(const Source & w, Format format, Packed & p) {
     const int64_t ot = tiles(w.out), in = w.in, nb = blocks(in), in2 = even(in);
     if (format == Format::F32 && w.type != DType::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
     switch (format) {
+        case Format::Q8_0: return pack_q8(w, p);
         case Format::F32: p.store.assign((size_t) (w.k * ot * in * kCols) * 4, 0); break;
         case Format::F16: p.store.assign((size_t) (w.k * ot * in * kCols) * 2, 0); break;
         case Format::BF16: p.store.assign((size_t) (w.k * ot * in2 * kCols) * 2, 0); break;
