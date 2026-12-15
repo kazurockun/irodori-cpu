@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <utility>
 #include <optional>
 #include <string>
 #include <vector>
@@ -76,26 +78,33 @@ public:
     /** A refused request throws RequestError naming the option. With chunk_frames > 0, deliver audio
      * synchronously to send and leave Result::samples empty. */
     Result synthesize(const Request & r, const Voice & voice, int chunk_frames = 0, const Audio & send = {});
-    void release_buffers() { codec_.release_buffers(); }
+    void release_buffers() { if (codec_) codec_->release_buffers(); }
+    bool low_memory() const { return low_memory_; }
 
-    int sample_rate() const { return codec_.sample_rate(); }
-    bool meanflow() const { return dit_.meanflow(); }
+    int sample_rate() const { return sample_rate_; }
+    bool meanflow() const { return meanflow_; }
     bool has_caption() const { return text_.has(Condition::Caption); }
     bool has_style() const { return text_.has(Condition::Style); }
     bool has_tags() const { return tags_; }
-    const Guidance & default_guidance() const { return sampler_.guidance(); }
+    const Guidance & default_guidance() const { return default_guidance_; }
     const TailCut & default_tail() const { return tail_; }
-    int default_steps() const { return sampler_.default_steps(); }
+    int default_steps() const { return default_steps_; }
 
 private:
     const Gguf & m_;
     const Kernels & k_;
+    bool low_memory_ = false;
     TextEncoder text_;
     mutable std::optional<SpeakerEncoder> speaker_;
-    Duration duration_;
-    Dit dit_;
-    Sampler sampler_;
-    Codec codec_;
+    std::optional<Duration> duration_;
+    std::optional<Dit> dit_;
+    std::optional<Sampler> sampler_;
+    bool meanflow_ = false;
+    Guidance default_guidance_;
+    int default_steps_ = 0;
+    std::optional<Codec> codec_;
+    int sample_rate_ = 48000, codec_hop_ = 1920;
+    std::map<std::string, std::pair<std::vector<float>, int64_t>> caption_cache_, style_cache_;
     TailCut tail_;
     std::string caption_prefix_, style_prefix_;
     int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0;

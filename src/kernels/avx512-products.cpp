@@ -90,6 +90,7 @@ thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
 thread_local Scratch<float> t_scales[2];
 thread_local Scratch<float> t_snake;
+thread_local Scratch<uint16_t> t_expanded;
 
 void store_int8(uint8_t * dst, __m512 v, __m512 inverse) {
     // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
@@ -339,8 +340,7 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
         uint16_t * panel = nullptr;
         if (f == Format::Q8_0) {
             // Expand a single tile for all its rows, preserving the F16 product and its order of sums.
-            thread_local Scratch<uint16_t> expanded;
-            panel = expanded.get(p.w->in * kCols);
+            panel = t_expanded.get(p.w->in * kCols);
             expand_q8(*p.w, t, panel);
         }
         for (int64_t r = r_begin; r < r_end; r += rows) {
@@ -502,6 +502,10 @@ void release_scratch() {
     for (auto & a : t_bf16) a = {};
     for (auto & a : t_u8) a = {};
     for (auto & a : t_scales) a = {};
+    t_snake = {};
+    t_expanded = {};
+    t_unit_h = {}; t_unit_x = {}; t_unit_a = {}; t_unit_scales = {};
+    t_unit_bf16 = {}; t_unit_u8 = {};
 }
 
 void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) {

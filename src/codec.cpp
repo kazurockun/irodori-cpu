@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "parallel.h"
 #include "stages.h"
 
 namespace irodori {
@@ -98,7 +99,9 @@ Snake Codec::snake(const std::string & name) const {
 void Codec::release_buffers() {
     for (auto & b : buffers_) b.reset();
     kept_ = 0;
-    if (k_.release_scratch) k_.release_scratch();
+    parallel_each([&](int64_t) {
+        if (k_.release_scratch) k_.release_scratch();
+    });
 }
 
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {

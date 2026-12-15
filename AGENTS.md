@@ -10,7 +10,9 @@ Muse. Earlier versions of the model are not read.
 - Throughput, not latency: what counts is when a sentence, or the last of many, is done. Sentences are synthesized one
   after another, each sampled in one pass and decoded whole by default. The experimental worker flag
   `--codec-chunk-frames` lets a player start during decoding. The worker releases codec buffers after two seconds
-  without input by default. `--idle-release-seconds N` sets this interval and zero keeps the buffers.
+  without input by default. In resident mode `--idle-release-seconds N` sets this interval and zero keeps the buffers.
+  `IRODORI_MEMORY_MODE=low` loads text layers in turn and frees the duration predictor, DiT and codec as each
+  finishes. It releases codec buffers after each sentence regardless of the timeout.
 - A voice is computed once: what the reference recording gives is kept in a voice file and reused for every sentence.
 - A text with v5's tags (`[笑い]` and the scoped ones) in the voice of a reference, or without one (voice `none`), with
   the style caption (`instructions`) on both models and the voice caption (`voice_caption`, for voice `none`) on
@@ -694,6 +696,30 @@ With eight frames, after two short sentences and 2.5 s without input, median RSS
 749.9 MiB with the default timeout and 755.6 MiB with `--idle-release-seconds 0` (three alternating pairs,
 peak RSS 804 MiB, steal 0.17 to 0.96%). First PCM on repeating the first sentence took 433 and 462 ms.
 In these runs retaining the buffers showed no speed advantage. PCM matched across the wait and both settings.
+
+### Low memory on Muse
+
+On 2026-12-15, booted 11:51:19 UTC, AMD EPYC 9D25, AVX-512F/BW/VL with VNNI and BF16, GCC 13.3 Release.
+YUKI-VOICE at 659f24e with local memory, speed and range decoding changes plus the port of gelmanes's patch
+(port SHA-256 starts with 5d587d47fc0f, binary 6375792cd09d). v5-Small-MF Q8_0 at int8, two threads, four
+steps, seed 42, Yuki voice. Three rounds of resident then low for each sentence, then three low runs on the
+longest sentence with `--codec-chunk-frames 64`. Each request ran in a fresh worker. Steal was 0.20 to 1.73%.
+Two threads peaked at 612.0 G ops/s of vpdpbusd and 18.9 GB/s of reads.
+
+Medians of process VmHWM, RSS from smaps_rollup 2.5 seconds after end, and wall time from sending the request
+through receiving end. The times include PCM transfer and exclude startup. The page cache was left alone.
+
+| Speech | Mode | Peak MiB | Idle MiB | Synthesis s |
+|---|---|---|---|---|
+| 2.16 s | resident | 844.8 | 750.1 | 0.961 |
+| 2.16 s | low | 406.3 | 30.8 | 1.958 |
+| 9.40 s | resident | 1,164.0 | 751.2 | 4.417 |
+| 9.40 s | low | 524.6 | 31.6 | 5.150 |
+| 25.76 s | resident | 1,893.7 | 762.1 | 13.070 |
+| 25.76 s | low | 1,257.3 | 34.0 | 14.175 |
+| 25.76 s | low, 64 frames | 452.8 | 31.2 | 12.962 |
+
+All 21 PCM streams and WAV files matched the pre-port worker (binary a4ebcf6ab26f) byte for byte.
 
 ### The DiT's attention
 

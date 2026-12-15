@@ -10,7 +10,7 @@
 | `--precision f32\|bf16\|int8` | DiT と codec の行列の積を計算する精度。既定は `f32`(下の「精度」を参照) |
 | `--add-voice NAME=FILE` | `worker` で使う声を voice file から登録する。何度でも指定できる |
 | `--codec-chunk-frames N` | `worker` で、音声を復元しながら受け取る実験用の設定。正の整数で区切りの長さを決める。1フレームは40 ms。[受け取り方](worker.md#答え) |
-| `--idle-release-seconds N` | `worker` が入力を待つ間、音声の復元に使う作業領域を残す秒数。0から2147483までの整数で、既定は2。0で解放を止める。[待機中のメモリ](worker.md#リクエスト) |
+| `--idle-release-seconds N` | 既定の `resident` モードで、`worker` が音声の復元に使う作業領域を残す秒数。0から2147483までの整数で、既定は2。0で解放を止める。[待機中のメモリ](worker.md#リクエスト) |
 | `--voice FILE\|none` | `say` で使う声。`none` は声をモデルに任せる |
 | `--text TEXT`、`-o OUT.wav` | `say` が読むテキストと、書き出す WAVE ファイル |
 
@@ -25,6 +25,30 @@ MODEL には `.gguf` のファイルのパスか、`irodori-tts-v5-mf`、`irodor
 | `--model MODEL` | codec を読むモデル。既定は `irodori-tts-v5-mf`。2つのモデルは同じ codec を使うので、どちらで作った voice file も両方で使える |
 
 参照音声は WAVE(16、24、32ビットの整数か32ビットの浮動小数点)で、サンプリングレートとチャンネル数は問いません。1本は120秒まで、複数を渡すとつないで1つの声にし、合計も120秒までです。
+
+## メモリを節約する
+
+この作業版をビルドして、`say` または `worker` の起動時に環境変数 `IRODORI_MEMORY_MODE=low` を指定します。既定の `resident` モードに戻すには、この指定を外して起動し直します。互換用の `IRODORI_LOW_MEMORY=1` を設定している場合は、その指定も外してください。
+
+```sh
+IRODORI_MEMORY_MODE=low build/irodori-cpu worker irodori-tts-v5-mf \
+  --threads 2 --precision int8 --codec-chunk-frames 64
+```
+
+`low` では必要な重みを順に読み込み、使い終わると解放します。待機中のメモリを節約できますが、文ごとに重みを用意する時間がかかります。長い文では音声の復元にもメモリを使います。ピークを抑えるには、上の例のように `worker` で[区切って復元](worker.md#答え)します。一括で復元するには `--codec-chunk-frames 64` を外します。
+
+2026年12月15日に Muse の AMD EPYC 9D25 で、雪の声を使って測りました。v5-Small-MF の Q8_0、`int8`、2スレッド、4ステップ、seed 42 で、各条件の3回の中央値です。ピークは `worker` の起動からの最大 RSS、待機時は合成終了の2.5秒後の RSS です。
+
+| 音声の長さ | 復元方法 | resident のピーク | low のピーク | resident の待機時 | low の待機時 |
+|---|---|---|---|---|---|
+| 2.16秒 | 一括 | 844.8 MiB | 406.3 MiB | 750.1 MiB | 30.8 MiB |
+| 9.40秒 | 一括 | 1,164.0 MiB | 524.6 MiB | 751.2 MiB | 31.6 MiB |
+| 25.76秒 | 一括 | 1,893.7 MiB | 1,257.3 MiB | 762.1 MiB | 34.0 MiB |
+| 25.76秒 | 64フレームずつ | 未測定 | 452.8 MiB | 未測定 | 31.2 MiB |
+
+この3文では両モードの WAV がバイト単位で一致しました。長文を64フレームずつ復元した場合も同じでした。2.16秒分の合成には、起動時間を除いて `resident` で0.96秒、`low` で1.96秒かかりました。
+
+`low` モードのパッチ `irodori-400mb-low.patch` を共有してくださった gelmanes さんに感謝します。上流の v0.1.7 に `9394eba` を加えた版向けのパッチを YUKI-VOICE に移植しました。移植時の実測と差分は `MEASURE-2026-12-15.md` とその付録の `log/port.patch` に記録しています。
 
 ## リクエストのオプション
 

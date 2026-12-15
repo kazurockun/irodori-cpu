@@ -28,6 +28,25 @@ public:
         for (std::thread & t : threads_) t.join();
     }
 
+    void run_each(int workers, void (*call)(void *, int64_t), void * ctx) {
+        std::lock_guard<std::mutex> job(job_);
+        const int helpers = workers - 1;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            while ((int) threads_.size() < helpers) threads_.emplace_back([this, id = (int) threads_.size()] { loop(id); });
+            call_ = call; ctx_ = ctx; n_ = workers; helpers_ = helpers; each_ = true;
+            next_.store(0, std::memory_order_relaxed);
+            active_.store(helpers, std::memory_order_relaxed);
+            generation_++;
+        }
+        wake_.notify_all();
+        t_in_parallel = true;
+        call(ctx, 0);
+        t_in_parallel = false;
+        std::unique_lock<std::mutex> lock(m_);
+        done_.wait(lock, [this] { return active_.load(std::memory_order_acquire) == 0; });
+    }
+
     void run(int64_t n, int workers, void (*call)(void *, int64_t), void * ctx) {
         // One job at a time; another thread's job waits for it.
         std::lock_guard<std::mutex> job(job_);
@@ -39,6 +58,7 @@ public:
             ctx_ = ctx;
             n_ = n;
             helpers_ = helpers;
+            each_ = false;
             next_.store(0, std::memory_order_relaxed);
             active_.store(helpers, std::memory_order_relaxed);
             generation_++;
@@ -64,8 +84,10 @@ private:
             void (*call)(void *, int64_t) = call_;
             void * ctx = ctx_;
             const int64_t n = n_;
+            const bool each = each_;
             lock.unlock();
-            for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
+            if (each) call(ctx, id + 1);
+            else for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
             lock.lock();
             if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_.notify_one();
         }
@@ -79,7 +101,7 @@ private:
     int64_t n_ = 0;
     int helpers_ = 0;
     uint64_t generation_ = 0;
-    bool stop_ = false;
+    bool stop_ = false, each_ = false;
     std::atomic<int64_t> next_{0};
     std::atomic<int> active_{0};
 };
@@ -94,5 +116,6 @@ Pool & pool() {
 bool in_parallel() { return t_in_parallel; }
 
 void run_parallel(int64_t n, int workers, void (*call)(void * ctx, int64_t i), void * ctx) { pool().run(n, workers, call, ctx); }
+void run_each(int workers, void (*call)(void * ctx, int64_t i), void * ctx) { pool().run_each(workers, call, ctx); }
 
 }  // namespace irodori
