@@ -50,6 +50,7 @@ class Dit {
 public:
     Dit(const Gguf & model, const Kernels & kernels);
 
+    static bool is_meanflow(const Gguf & model);
     bool meanflow() const { return meanflow_; }
 
     /** A sentence's keys and values of each condition in every block, which no step changes. */

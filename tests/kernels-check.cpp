@@ -14,6 +14,7 @@
 
 #include "kernels.h"
 #include "numeric.h"
+#include "parallel.h"
 
 using namespace irodori;
 
@@ -26,6 +27,35 @@ double snr(const std::vector<float> & a, const std::vector<float> & b) {
         noise += (double) (a[i] - b[i]) * (a[i] - b[i]);
     }
     return noise == 0 ? INFINITY : 10 * std::log10(signal / noise);
+}
+
+bool check_attention(const Kernels & fast) {
+    std::mt19937 rng(17);
+    std::normal_distribution<float> random;
+    constexpr int heads = 4, queries = 11;
+    for (int dim : {64, 128, 32}) {
+        const int width = heads * dim;
+        for (int keys : {129, 1, 16, 31, 127}) {
+            std::vector<float> q(queries * width), k(keys * width), v(k.size());
+            for (auto * input : {&q, &k, &v}) {
+                for (auto & x : *input) x = random(rng);
+            }
+            const auto run = [&](const Kernels & kernels) {
+                std::vector<float> y(q.size());
+                kernels.attention(q.data(), queries, k.data(), v.data(), keys, heads, dim, 1.0f / std::sqrt((float) dim), y.data());
+                return y;
+            };
+            // Reusing a longer sequence's storage must give the same bits as starting with empty buffers.
+            const auto reused = run(fast);
+            if (fast.release_scratch) parallel_each([&](int64_t) { fast.release_scratch(); });
+            if (run(fast) != reused || !(snr(reused, run(plain_kernels())) >= 100)) {
+                std::printf("attention FAILED with %d keys, head dimension %d\n", keys, dim);
+                return false;
+            }
+        }
+    }
+    std::printf("attention ok with reused and released buffers\n");
+    return true;
 }
 
 /** A weight of `type` with values of about unit size, ne = [in, out, k], and the storage that holds it. */
@@ -102,6 +132,7 @@ int main() {
             std::printf("%s: the plain kernels are the fastest here; nothing to compare\n", precision_name(p));
             continue;
         }
+        if (p == Precision::F32) ok = check_attention(fast) && ok;
         if (p == Precision::Int8) {
             for (int c : {96, 192, 384}) ok = check_snake_int8(fast, c) && ok;
         }

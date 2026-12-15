@@ -45,7 +45,9 @@ struct Guidance {
  */
 class Sampler {
 public:
-    Sampler(Dit & dit, const Gguf & model);
+    explicit Sampler(const Gguf & model);
+
+    bool meanflow() const { return meanflow_; }
 
     const Guidance & guidance() const { return guidance_; }
     int default_steps() const { return default_steps_; }
@@ -77,11 +79,11 @@ public:
      * The velocity of step `step` of the schedule `times` after the guidance and the rescaling; `out`, when given,
      * receives the DiT's output for each branch.
      */
-    std::vector<float> velocity(const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, const std::vector<float> & times, int step,
-                                const Guidance & g, bool tags, std::vector<float> * out = nullptr);
+    std::vector<float> velocity(Dit & dit, const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, const std::vector<float> & times, int step,
+                                const Guidance & g, bool tags, std::vector<float> * out = nullptr) const;
 
     /** The latent [frames, 32] reached from `noise` in `steps` steps. */
-    std::vector<float> sample(const Dit::Prepared & p, std::vector<float> noise, int64_t frames, int steps, const Guidance & g, bool tags);
+    std::vector<float> sample(Dit & dit, const Dit::Prepared & p, std::vector<float> noise, int64_t frames, int steps, const Guidance & g, bool tags) const;
 
     /** Whether the tags need a branch of their own, the text without them: their scale is not the text's, or their range starts later. */
     static bool tags_guided(const Guidance & g);
@@ -89,7 +91,7 @@ public:
 private:
     static float tag_coefficient(const Guidance & g, float t);
 
-    Dit & dit_;
+    bool meanflow_;
     int default_steps_;
     Guidance guidance_;
 };

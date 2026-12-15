@@ -2,8 +2,7 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <utility>
+#include <list>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,6 +18,11 @@
 #include "text-encoder.h"
 
 namespace irodori {
+
+enum class MemoryMode { Resident, Low };
+
+MemoryMode parse_memory_mode(const std::string & value);
+MemoryMode memory_mode_from_env();
 
 /** A voice: the speaker condition [tokens, dim] the model speaks in, or none for the runtime's no_ref. */
 struct Voice {
@@ -59,7 +63,7 @@ struct Request {
  */
 class Synthesizer {
 public:
-    Synthesizer(const Gguf & model, const Kernels & kernels);
+    Synthesizer(const Gguf & model, const Kernels & kernels, MemoryMode mode = memory_mode_from_env());
 
     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
     Voice load_voice(const std::string & path) const;
@@ -82,29 +86,32 @@ public:
     bool low_memory() const { return low_memory_; }
 
     int sample_rate() const { return sample_rate_; }
-    bool meanflow() const { return meanflow_; }
+    bool meanflow() const { return sampler_.meanflow(); }
     bool has_caption() const { return text_.has(Condition::Caption); }
     bool has_style() const { return text_.has(Condition::Style); }
     bool has_tags() const { return tags_; }
-    const Guidance & default_guidance() const { return default_guidance_; }
+    const Guidance & default_guidance() const { return sampler_.guidance(); }
     const TailCut & default_tail() const { return tail_; }
-    int default_steps() const { return default_steps_; }
+    int default_steps() const { return sampler_.default_steps(); }
 
 private:
     const Gguf & m_;
     const Kernels & k_;
     bool low_memory_ = false;
+    Sampler sampler_;
     TextEncoder text_;
     mutable std::optional<SpeakerEncoder> speaker_;
     std::optional<Duration> duration_;
     std::optional<Dit> dit_;
-    std::optional<Sampler> sampler_;
-    bool meanflow_ = false;
-    Guidance default_guidance_;
-    int default_steps_ = 0;
     std::optional<Codec> codec_;
     int sample_rate_ = 48000, codec_hop_ = 1920;
-    std::map<std::string, std::pair<std::vector<float>, int64_t>> caption_cache_, style_cache_;
+    struct Caption {
+        std::string text;
+        std::vector<float> state;
+        int64_t tokens;
+    };
+    std::list<Caption> caption_cache_, style_cache_;
+    void encode_caption(Condition kind, const std::string & text, std::vector<float> & state, int64_t & tokens);
     TailCut tail_;
     std::string caption_prefix_, style_prefix_;
     int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0;

@@ -8,6 +8,7 @@
 |---|---|
 | `--threads N` | 計算に使うスレッドの数。既定は論理 CPU の数。CPU の使える量が制限されている環境では、少なくすると速くなる |
 | `--precision f32\|bf16\|int8` | DiT と codec の行列の積を計算する精度。既定は `f32`(下の「精度」を参照) |
+| `--memory-mode resident\|low` | 重みをメモリに残して使うか、必要なときに読み込むかを選ぶ。既定は `resident`。[メモリを節約する](#メモリを節約する) |
 | `--add-voice NAME=FILE` | `worker` で使う声を voice file から登録する。何度でも指定できる |
 | `--codec-chunk-frames N` | `worker` で、音声を復元しながら受け取る実験用の設定。正の整数で区切りの長さを決める。1フレームは40 ms。[受け取り方](worker.md#答え) |
 | `--idle-release-seconds N` | 既定の `resident` モードで、`worker` が音声の復元に使う作業領域を残す秒数。0から2147483までの整数で、既定は2。0で解放を止める。[待機中のメモリ](worker.md#リクエスト) |
@@ -28,25 +29,27 @@ MODEL には `.gguf` のファイルのパスか、`irodori-tts-v5-mf`、`irodor
 
 ## メモリを節約する
 
-この作業版をビルドして、`say` または `worker` の起動時に環境変数 `IRODORI_MEMORY_MODE=low` を指定します。既定の `resident` モードに戻すには、この指定を外して起動し直します。互換用の `IRODORI_LOW_MEMORY=1` を設定している場合は、その指定も外してください。
+この作業版をビルドし、`say` または `worker` の起動時に `--memory-mode low` を指定します。使い終わった重みを順に解放するので、待機中のメモリを節約できます。文ごとに重みを用意する時間がかかります。
 
 ```sh
-IRODORI_MEMORY_MODE=low build/irodori-cpu worker irodori-tts-v5-mf \
-  --threads 2 --precision int8 --codec-chunk-frames 64
+build/irodori-cpu worker irodori-tts-v5-mf --threads 2 --precision int8 --memory-mode low
 ```
 
-`low` では必要な重みを順に読み込み、使い終わると解放します。待機中のメモリを節約できますが、文ごとに重みを用意する時間がかかります。長い文では音声の復元にもメモリを使います。ピークを抑えるには、上の例のように `worker` で[区切って復元](worker.md#答え)します。一括で復元するには `--codec-chunk-frames 64` を外します。
+コマンドラインの指定を優先します。指定を省くと、環境変数 `IRODORI_MEMORY_MODE`（`resident` または `low`）、旧設定の `IRODORI_LOW_MEMORY`（`0` で `resident`、`1` で `low`）の順に調べます。最初に見つかった設定の値が空か、決められた値以外なら起動時にエラーになります。設定がなければ `resident` です。
 
-2026年12月15日に Muse の AMD EPYC 9D25 で、雪の声を使って測りました。v5-Small-MF の Q8_0、`int8`、2スレッド、4ステップ、seed 42 で、各条件の3回の中央値です。ピークは `worker` の起動からの最大 RSS、待機時は合成終了の2.5秒後の RSS です。
+どちらのモードでも、長い音声は内部で64フレームずつ復元してつなぎます。`worker` から復元の途中で音声を受け取りたいときは [`--codec-chunk-frames`](worker.md#答え) で区切りの長さを指定します。
 
-| 音声の長さ | 復元方法 | resident のピーク | low のピーク | resident の待機時 | low の待機時 |
-|---|---|---|---|---|---|
-| 2.16秒 | 一括 | 844.8 MiB | 406.3 MiB | 750.1 MiB | 30.8 MiB |
-| 9.40秒 | 一括 | 1,164.0 MiB | 524.6 MiB | 751.2 MiB | 31.6 MiB |
-| 25.76秒 | 一括 | 1,893.7 MiB | 1,257.3 MiB | 762.1 MiB | 34.0 MiB |
-| 25.76秒 | 64フレームずつ | 未測定 | 452.8 MiB | 未測定 | 31.2 MiB |
+2026年12月16日に Muse の AMD EPYC 9D25 で、雪の声を使って測りました。v5-Small-MF の Q8_0、`int8`、2スレッド、4ステップ、seed 42 での4回の中央値です。毎回新しい `worker` で短文、中文、長文の順に読み、待機時のメモリは長文を読み終えた2.5秒後に測りました。
 
-この3文では両モードの WAV がバイト単位で一致しました。長文を64フレームずつ復元した場合も同じでした。2.16秒分の合成には、起動時間を除いて `resident` で0.96秒、`low` で1.96秒かかりました。
+| 測った時点 | resident | low |
+|---|---|---|
+| 起動から `ready` までのピーク | 804.1 MiB | 99.9 MiB |
+| 短文（2.16秒）までのピーク | 835.6 MiB | 406.0 MiB |
+| 中文（9.40秒）までのピーク | 869.0 MiB | 421.0 MiB |
+| 長文（25.76秒）までのピーク | 908.8 MiB | 453.2 MiB |
+| 待機時 | 752.1 MiB | 34.3 MiB |
+
+この3文では両モードの WAV がバイト単位で一致しました。長文の合成には、起動時間を除いて `resident` で10.53秒、`low` で12.16秒かかりました。
 
 `low` モードのパッチ `irodori-400mb-low.patch` を共有してくださった gelmanes さんに感謝します。上流の v0.1.7 に `9394eba` を加えた版向けのパッチを YUKI-VOICE に移植しました。移植時の実測と差分は `MEASURE-2026-12-15.md` とその付録の `log/port.patch` に記録しています。
 

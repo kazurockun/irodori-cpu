@@ -109,7 +109,7 @@ struct Kernels {
 
     void (*sigmoid_gate)(float * y, const float * g, int64_t n);
 
-    /** Free the calling thread's full-length product inputs between batches of requests. */
+    /** Free the calling thread's product and attention buffers between batches of requests. */
     void (*release_scratch)() = nullptr;
 };
 

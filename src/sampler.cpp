@@ -41,9 +41,9 @@ double shortest_decimal(float v) {
 
 }  // namespace
 
-Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit) {
+Sampler::Sampler(const Gguf & m) : meanflow_(Dit::is_meanflow(m)) {
     default_steps_ = (int) m.u64("irodori-tts.sampler.default_steps");
-    if (dit.meanflow()) return;
+    if (meanflow_) return;
     const std::string p = "irodori-tts.sampler.";
     auto f32 = [&](const std::string & key) { return (float) m.f64(key); };
     guidance_.text = f32(p + "cfg_text");
@@ -166,7 +166,7 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
 }
 
 std::vector<float> Sampler::schedule(int steps, float sway) const {
-    if (dit_.meanflow()) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
+    if (meanflow_) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
     // Sway Sampling (F5-TTS) as the runtime bends the linear schedule, in float32; RF then starts just short of pure noise.
     std::vector<float> t = linspace(0.0f, 1.0f, (int64_t) steps + 1);
     // Python's 0.5 * math.pi, which torch rounds to float32 to multiply a float32 tensor.
@@ -192,7 +192,7 @@ float Sampler::tag_coefficient(const Guidance & g, float t) {
 std::vector<Branch> Sampler::branches(int step, float t, const Guidance & g, bool tags, std::vector<float> * scales) const {
     std::vector<Branch> out(1);
     if (scales) scales->clear();
-    if (dit_.meanflow()) return out;
+    if (meanflow_) return out;
     enum class Condition { Text, Speaker, Caption, Style, Tag };
     struct Guide {
         Condition condition;
@@ -249,12 +249,12 @@ SpeakerScale Sampler::speaker_scale(const Guidance & g, const std::vector<float>
     return {g.speaker_kv_scale, g.speaker_kv_layers};
 }
 
-std::vector<float> Sampler::velocity(const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, const std::vector<float> & times,
-                                     int step, const Guidance & g, bool tags, std::vector<float> * out) {
+std::vector<float> Sampler::velocity(Dit & dit, const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, const std::vector<float> & times,
+                                     int step, const Guidance & g, bool tags, std::vector<float> * out) const {
     const float t = times[(size_t) step], t_next = times[(size_t) step + 1];
     std::vector<float> scales;
     const std::vector<Branch> b = branches(step, t, g, tags, &scales);
-    std::vector<float> v = dit_.velocity(x, frames, t, t - t_next, p, b, speaker_scale(g, times, step));
+    std::vector<float> v = dit.velocity(x, frames, t, t - t_next, p, b, speaker_scale(g, times, step));
     if (out) *out = v;
     const size_t n = x.size();
     if (b.size() > 1) {
@@ -276,13 +276,13 @@ std::vector<float> Sampler::velocity(const Dit::Prepared & p, const std::vector<
     return v;
 }
 
-std::vector<float> Sampler::sample(const Dit::Prepared & p, std::vector<float> x, int64_t frames, int steps, const Guidance & g, bool tags) {
+std::vector<float> Sampler::sample(Dit & dit, const Dit::Prepared & p, std::vector<float> x, int64_t frames, int steps, const Guidance & g, bool tags) const {
     const std::vector<float> times = schedule(steps, g.sway);
     if (g.truncation) {
         for (float & v : x) v = v * *g.truncation;
     }
     for (int i = 0; i < steps; i++) {
-        const std::vector<float> v = velocity(p, x, frames, times, i, g, tags);
+        const std::vector<float> v = velocity(dit, p, x, frames, times, i, g, tags);
         const float dt = times[(size_t) i + 1] - times[(size_t) i];
         for (size_t j = 0; j < x.size(); j++) x[j] = x[j] + v[j] * dt;
     }

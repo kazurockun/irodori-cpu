@@ -92,6 +92,16 @@ void weigh_values(const float * const * s, int64_t nr, const float * v, int64_t 
     }
 }
 
+struct AttentionScratch {
+    std::vector<float> kt, vh, scores;
+};
+thread_local AttentionScratch t_attention;
+
+void release_scratch() {
+    t_attention = {};
+    avx512::release_scratch();
+}
+
 // Per head: its keys transposed to [head_dim][keys], so that 16 keys' scores fill a vector, and its values gathered
 // to [keys][head_dim]; then 8 queries at a time.
 void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
@@ -100,7 +110,14 @@ void attention(const float * q, int64_t n_q, const float * k, const float * v, i
     constexpr int64_t kQ = 8;
     const int64_t width = heads * head_dim, padded = (n_kv + 15) / 16 * 16, vectors = head_dim / 16;
     parallel_for(heads, [&](int64_t h) {
-        std::vector<float> kt((size_t) (head_dim * padded), 0.0f), vh((size_t) (n_kv * head_dim)), s((size_t) (kQ * padded));
+        auto & [kt, vh, s] = t_attention;
+        kt.resize((size_t) (head_dim * padded));
+        vh.resize((size_t) (n_kv * head_dim));
+        s.resize((size_t) (kQ * padded));
+        // The last vector includes lanes left over from a different head or sequence length.
+        if (padded != n_kv) {
+            for (int64_t d = 0; d < head_dim; d++) std::fill(kt.begin() + d * padded + n_kv, kt.begin() + (d + 1) * padded, 0.0f);
+        }
         for (int64_t j = 0; j < n_kv; j++) {
             const float * kj = k + j * width + h * head_dim;
             for (int64_t d = 0; d < head_dim; d++) kt[(size_t) (d * padded + j)] = kj[d];
@@ -176,7 +193,7 @@ void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha
 const Kernels & avx512_kernels() {
     static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::conv_transpose, avx512::snake,
                            avx512::snake_conv1d, avx512::snake_conv_transpose, avx512::residual_units, attention, swiglu, sigmoid_gate,
-                           avx512::release_scratch};
+                           release_scratch};
     return k;
 }
 

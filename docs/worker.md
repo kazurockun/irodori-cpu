@@ -7,10 +7,10 @@
 モデルを読み終えると、`ready` の行を1つ書きます。
 
 ```json
-{"type":"ready","protocol":4,"defaults":{"steps":8},"model":{"name":"Irodori-TTS-v5-Small-MF","sample_rate":48000,"voices":["me","none"]}}
+{"type":"ready","protocol":4,"memory_mode":"resident","defaults":{"steps":8},"model":{"name":"Irodori-TTS-v5-Small-MF","sample_rate":48000,"voices":["me","none"]}}
 ```
 
-`defaults` はコマンドラインで指定したリクエストのオプション、`voices` は使える声の名前です。モデルを読めなかったときやコマンドラインのオプションが受け付けられないときは、`ready` の代わりに `fatal` の行を書いて終わります。
+`memory_mode` は起動時に選んだ[メモリの使い方](options.md#メモリを節約する)で、`resident` か `low` です。標準エラー出力にも記録します。`defaults` はコマンドラインで指定したリクエストのオプション、`voices` は使える声の名前です。モデルを読めなかったときやコマンドラインのオプションが受け付けられないときは、`ready` の代わりに `fatal` の行を書いて終わります。
 
 ```json
 {"type":"fatal","error":{"code":"unsupported","option":"voice_caption","message":"..."}}

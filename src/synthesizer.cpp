@@ -1,5 +1,6 @@
 #include "synthesizer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -16,30 +17,22 @@
 
 namespace irodori {
 
-namespace {
-
-bool low_memory_env();
-
-struct LowMemoryMallopt {
-    LowMemoryMallopt() {
-#if defined(__GLIBC__)
-        if (low_memory_env()) {
-            mallopt(M_ARENA_MAX, 1);
-            mallopt(M_TRIM_THRESHOLD, 4096);
-            mallopt(M_MMAP_THRESHOLD, 16384);
-            mallopt(M_TOP_PAD, 0);
-        }
-#endif
-    }
-};
-LowMemoryMallopt low_memory_mallopt;
-
-bool low_memory_env() {
-    const char * mode = std::getenv("IRODORI_MEMORY_MODE");
-    if (mode && std::strcmp(mode, "low") == 0) return true;
-    const char * legacy = std::getenv("IRODORI_LOW_MEMORY");
-    return legacy && std::strcmp(legacy, "1") == 0;
+MemoryMode parse_memory_mode(const std::string & value) {
+    if (value == "resident") return MemoryMode::Resident;
+    if (value == "low") return MemoryMode::Low;
+    throw RequestError("invalid_argument", "--memory-mode or IRODORI_MEMORY_MODE expects resident or low, got '" + value + "'", "memory_mode");
 }
+
+MemoryMode memory_mode_from_env() {
+    if (const char * mode = std::getenv("IRODORI_MEMORY_MODE")) return parse_memory_mode(mode);
+    if (const char * legacy = std::getenv("IRODORI_LOW_MEMORY")) {
+        if (std::strcmp(legacy, "1") == 0) return MemoryMode::Low;
+        if (std::strcmp(legacy, "0") != 0) throw RequestError("invalid_argument", "IRODORI_LOW_MEMORY expects 0 or 1", "memory_mode");
+    }
+    return MemoryMode::Resident;
+}
+
+namespace {
 
 void rss_log(const char * stage) {
     if (!std::getenv("IRODORI_RSS_LOG")) return;
@@ -56,6 +49,29 @@ void trim_memory() {
     malloc_trim(0);
 #endif
 }
+
+// Resident stages already exist. A stage loaded for this request must also be dropped on a rejected
+// length, a failed preparation or an exception from the audio sink.
+template <class T> class ScopedStage {
+public:
+    ScopedStage(std::optional<T> & stage, const Gguf & model, const Kernels & kernels)
+        : stage_(stage), kernels_(kernels), temporary_(!stage) {
+        if (temporary_) stage_.emplace(model, kernels);
+    }
+    ~ScopedStage() {
+        if (!temporary_) return;
+        stage_.reset();
+        if (kernels_.release_scratch) parallel_each([&](int64_t) { kernels_.release_scratch(); });
+        trim_memory();
+    }
+    ScopedStage(const ScopedStage &) = delete;
+    ScopedStage & operator=(const ScopedStage &) = delete;
+
+private:
+    std::optional<T> & stage_;
+    const Kernels & kernels_;
+    bool temporary_;
+};
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -81,27 +97,12 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
 
 }  // namespace
 
-Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
-    : m_(model), k_(kernels), low_memory_(low_memory_env()), text_(model, kernels, low_memory_) {
-    dit_.emplace(model, kernels);
-    sampler_.emplace(*dit_, model);
-    meanflow_ = dit_->meanflow();
-    default_guidance_ = sampler_->guidance();
-    default_steps_ = sampler_->default_steps();
-    if (low_memory_) {
-#if defined(__GLIBC__)
-        mallopt(M_ARENA_MAX, 1);
-        mallopt(M_TRIM_THRESHOLD, 4096);
-        mallopt(M_MMAP_THRESHOLD, 16384);
-        mallopt(M_TOP_PAD, 0);
-#endif
-        sampler_.reset();
-        dit_.reset();
-        trim_memory();
-    }
+Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, MemoryMode mode)
+    : m_(model), k_(kernels), low_memory_(mode == MemoryMode::Low), sampler_(model), text_(model, kernels, low_memory_) {
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     codec_hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
     if (!low_memory_) {
+        dit_.emplace(model, kernels);
         duration_.emplace(model, kernels);
         codec_.emplace(model, kernels);
     }
@@ -147,6 +148,29 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     return voice_from_latent(std::vector<float>(t.f32(), t.f32() + t.elements()));
 }
 
+void Synthesizer::encode_caption(Condition kind, const std::string & text, std::vector<float> & state, int64_t & tokens) {
+    if (text.empty()) return;
+    const bool style = kind == Condition::Style;
+    auto & cache = style ? style_cache_ : caption_cache_;
+    if (low_memory_) {
+        const auto hit = std::find_if(cache.begin(), cache.end(), [&](const Caption & item) { return item.text == text; });
+        if (hit != cache.end()) {
+            cache.splice(cache.begin(), cache, hit);
+            state = hit->state;
+            tokens = hit->tokens;
+            return;
+        }
+    }
+    const auto ids = text_.ids(text, style ? style_max_tokens_ : caption_max_tokens_, style ? "the style caption" : "the voice caption");
+    state = text_.encode(ids, kind);
+    tokens = (int64_t) ids.size();
+    if (low_memory_) {
+        constexpr size_t limit = 16;
+        cache.push_front({text, state, tokens});
+        if (cache.size() > limit) cache.pop_back();
+    }
+}
+
 Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, int chunk_frames, const Audio & send) {
     if (chunk_frames < 0 || (chunk_frames > 0 && !send)) throw std::invalid_argument("chunked decoding needs a positive size and an audio sink");
     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
@@ -170,68 +194,44 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
                                                                           : nullptr;
         if (idle) throw RequestError("invalid_argument", std::string("keep_tail leaves the tail uncut, so ") + idle + " has no effect; leave out one of them", idle);
     }
-    const int steps = r.steps > 0 ? r.steps : default_steps_;
-    if (!duration_) duration_.emplace(m_, k_);
-    duration_->check(r.length);
+    const int steps = r.steps > 0 ? r.steps : default_steps();
     const std::string normalized = normalize_text(r.text);
     if (normalized.empty()) throw RequestError("invalid_argument", "the text is empty after normalization; give a text to speak", "text");
     const std::optional<std::string> untagged = !meanflow() && tags_ ? strip_tags(normalized) : std::nullopt;
-    Guidance guidance = meanflow() ? Guidance{} : (r.guidance ? *r.guidance : default_guidance_);
+    Guidance guidance = r.guidance.value_or(default_guidance());
+    if (!meanflow()) guidance = sampler_.check(guidance, steps, {reference, !caption.empty(), !style.empty(), untagged.has_value()});
 
     Result out;
+    Conditions c;
+    Length length;
     auto t0 = std::chrono::steady_clock::now();
     std::optional<StageScope> scope(std::in_place, out.stages, Stage::Text);
-    const std::vector<int32_t> ids = text_.ids(normalized, text_.max_tokens(), "the text");
-    out.tokens = (int64_t) ids.size();
-    Conditions c;
-    c.text = text_.encode(ids);
-    c.text_tokens = out.tokens;
-    if (untagged && Sampler::tags_guided(guidance)) {
-        // The text without its tags, for the branch of the guidance that leaves them out.
-        const std::vector<int32_t> u = text_.ids(*untagged, text_.max_tokens(), "the text without its tags");
-        c.untagged = text_.encode(u);
-        c.untagged_tokens = (int64_t) u.size();
-    }
-    // A caption is tokenized as it is written, after <s>, as the runtime's caption tokenizer takes it.
-    if (!caption.empty()) {
-        const auto cached = low_memory_ ? caption_cache_.find(caption) : caption_cache_.end();
-        if (cached != caption_cache_.end()) {
-            c.caption = cached->second.first;
-            c.caption_tokens = cached->second.second;
-        } else {
-            const std::vector<int32_t> ids_c = text_.ids(caption, caption_max_tokens_, "the voice caption");
-            c.caption = text_.encode(ids_c, Condition::Caption);
-            c.caption_tokens = (int64_t) ids_c.size();
-            if (low_memory_) caption_cache_[caption] = {c.caption, c.caption_tokens};
+    {
+        ScopedStage duration(duration_, m_, k_);
+        duration_->check(r.length);
+        const std::vector<int32_t> ids = text_.ids(normalized, text_.max_tokens(), "the text");
+        out.tokens = (int64_t) ids.size();
+        c.text = text_.encode(ids);
+        c.text_tokens = out.tokens;
+        if (untagged && Sampler::tags_guided(guidance)) {
+            // The text without its tags, for the branch of the guidance that leaves them out.
+            const std::vector<int32_t> u = text_.ids(*untagged, text_.max_tokens(), "the text without its tags");
+            c.untagged = text_.encode(u);
+            c.untagged_tokens = (int64_t) u.size();
         }
-    }
-    if (!style.empty()) {
-        const auto cached = low_memory_ ? style_cache_.find(style) : style_cache_.end();
-        if (cached != style_cache_.end()) {
-            c.style = cached->second.first;
-            c.style_tokens = cached->second.second;
-        } else {
-            const std::vector<int32_t> ids_s = text_.ids(style, style_max_tokens_, "the style caption");
-            c.style = text_.encode(ids_s, Condition::Style);
-            c.style_tokens = (int64_t) ids_s.size();
-            if (low_memory_) style_cache_[style] = {c.style, c.style_tokens};
+        encode_caption(Condition::Caption, caption, c.caption, c.caption_tokens);
+        encode_caption(Condition::Style, style, c.style, c.style_tokens);
+        c.speaker = voice.speaker;
+        rss_log("text-encoded");
+        c.speaker_tokens = voice.tokens;
+        float predicted = 0;
+        scope.emplace(out.stages, Stage::Duration);
+        if (!r.length.fixed()) {
+            // The speaker's summary is its condition's first row, or the learned null speaker without a reference.
+            predicted = Duration::sum(duration_->token_frames(ids, c.text, reference ? voice.speaker.data() : nullptr, c.caption, c.style));
         }
-    }
-    if (low_memory_) trim_memory();
-    c.speaker = voice.speaker;
-    rss_log("text-encoded");
-    c.speaker_tokens = voice.tokens;
-    float predicted = 0;
-    scope.emplace(out.stages, Stage::Duration);
-    if (!r.length.fixed()) {
-        // The speaker's summary is its condition's first row, or the learned null speaker without a reference.
-        predicted = Duration::sum(duration_->token_frames(ids, c.text, reference ? voice.speaker.data() : nullptr, c.caption, c.style));
-    }
-    const Length length = duration_->length(r.length, predicted);
-    rss_log("duration-done");
-    if (low_memory_) {
-        duration_.reset();
-        trim_memory();
+        length = duration_->length(r.length, predicted);
+        rss_log("duration-done");
     }
     out.frames = length.frames;
 
@@ -246,35 +246,21 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     }
     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
     if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
-    if (!dit_) {
-        dit_.emplace(m_, k_);
-        sampler_.emplace(*dit_, m_);
-        rss_log("dit-loaded");
-    }
-    if (!meanflow()) guidance = sampler_->check(guidance, steps, {reference, !caption.empty(), !style.empty(), untagged.has_value()});
-    const Dit::Prepared prepared = dit_->prepare(c);
-    rss_log("prepared");
-    out.text_seconds = seconds_since(t0);
+    {
+        ScopedStage dit(dit_, m_, k_);
+        if (low_memory_) rss_log("dit-loaded");
+        const Dit::Prepared prepared = dit_->prepare(c);
+        rss_log("prepared");
+        out.text_seconds = seconds_since(t0);
 
-    t0 = std::chrono::steady_clock::now();
-    scope.emplace(out.stages, Stage::Sampling);
-    x = sampler_->sample(prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0);
-    rss_log("sampled");
-    if (low_memory_) {
-#if defined(__GLIBC__)
-        mallopt(M_ARENA_MAX, 1);
-        mallopt(M_TRIM_THRESHOLD, 4096);
-        mallopt(M_MMAP_THRESHOLD, 16384);
-        mallopt(M_TOP_PAD, 0);
-#endif
-        sampler_.reset();
-        dit_.reset();
-        trim_memory();
-        rss_log("dit-unloaded");
+        t0 = std::chrono::steady_clock::now();
+        scope.emplace(out.stages, Stage::Sampling);
+        x = sampler_.sample(*dit_, prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0);
+        rss_log("sampled");
     }
+    if (low_memory_) rss_log("dit-unloaded");
     out.sampling_seconds = seconds_since(t0);
 
-    if (low_memory_ && k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
     int64_t samples = length.samples;
     if (!tail.keep) {
         const int flat = flattening_point(tail, x, length.frames, latent_dim_);
@@ -282,30 +268,28 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     }
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Codec);
-    if (!codec_) codec_.emplace(m_, k_);
-    rss_log("codec-loaded");
-    // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
-    const int64_t hop = codec_->hop(), frames = (samples + hop - 1) / hop;
-    const int64_t decoded = std::min<int64_t>(length.frames, frames + codec_->reach());
-    x.resize((size_t) decoded * latent_dim_);
-    if (chunk_frames == 0) {
-        out.samples = codec_->decode(x);
-        rss_log("codec-decoded");
-        out.samples.resize((size_t) samples);
-    } else {
-        for (int64_t first = 0; first < frames; first += chunk_frames) {
-            const int64_t end = std::min(frames, first + chunk_frames);
+    {
+        ScopedStage codec(codec_, m_, k_);
+        rss_log("codec-loaded");
+        const int64_t hop = codec_->hop(), frames = (samples + hop - 1) / hop;
+        // Keep the context after a tail cut. Internal ranges bound the working set without changing
+        // when the caller receives the sentence or how the worker splits its PCM lines.
+        const int64_t decoded = std::min<int64_t>(length.frames, frames + codec_->reach());
+        x.resize((size_t) decoded * latent_dim_);
+        constexpr int64_t block = 64;
+        const int64_t stride = chunk_frames ? chunk_frames : block;
+        if (!chunk_frames && frames > stride) out.samples.reserve((size_t) samples);
+        for (int64_t first = 0; first < frames; first += stride) {
+            const int64_t end = std::min(frames, first + stride);
             auto part = codec_->decode_range(x, first, end);
             if (end == frames) part.resize((size_t) (samples - first * hop));
-            send(part);
+            if (chunk_frames) send(part);
+            else if (frames <= stride) out.samples = std::move(part);
+            else out.samples.insert(out.samples.end(), part.begin(), part.end());
         }
+        rss_log("codec-decoded");
     }
-    if (low_memory_) {
-        codec_->release_buffers();
-        codec_.reset();
-        trim_memory();
-        rss_log("codec-unloaded");
-    }
+    if (low_memory_) rss_log("codec-unloaded");
     out.codec_seconds = seconds_since(t0);
     scope.reset();
     return out;

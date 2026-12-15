@@ -16,6 +16,7 @@ const char * kUsage =
     "usage: irodori-cpu COMMAND ...\n"
     "  worker MODEL [options]           answers JSON Lines on stdin as speech.cpp's speech worker does\n"
     "  say MODEL --text TEXT -o OUT.wav speaks a text into a WAVE file\n"
+    "    worker and say accept --memory-mode resident|low (default resident)\n"
     "  pull NAME[:TYPE]...              fetches models and prints their paths\n"
     "  voice [--lufs X | --keep-loudness] [--model MODEL] REF.wav... OUT.voice.gguf\n"
     "                                   makes a voice file from recordings\n"

@@ -8,11 +8,13 @@ Muse. Earlier versions of the model are not read.
 ## What it is for
 
 - Throughput, not latency: what counts is when a sentence, or the last of many, is done. Sentences are synthesized one
-  after another, each sampled in one pass and decoded whole by default. The experimental worker flag
-  `--codec-chunk-frames` lets a player start during decoding. The worker releases codec buffers after two seconds
+  after another, each sampled in one pass. By default, `say` and `worker` decode up to 64 frames at a time
+  and deliver the sentence after decoding. The experimental worker flag `--codec-chunk-frames` lets a player
+  start during decoding. The worker releases codec buffers after two seconds
   without input by default. In resident mode `--idle-release-seconds N` sets this interval and zero keeps the buffers.
-  `IRODORI_MEMORY_MODE=low` loads text layers in turn and frees the duration predictor, DiT and codec as each
-  finishes. It releases codec buffers after each sentence regardless of the timeout.
+  `--memory-mode low` loads text layers in turn and frees the duration predictor, DiT and codec as each
+  finishes. It releases codec buffers after each sentence regardless of the timeout. The flag overrides
+  `IRODORI_MEMORY_MODE`, then `IRODORI_LOW_MEMORY` (0 or 1). The worker reports the choice in `ready.memory_mode`.
 - A voice is computed once: what the reference recording gives is kept in a voice file and reused for every sentence.
 - A text with v5's tags (`[笑い]` and the scoped ones) in the voice of a reference, or without one (voice `none`), with
   the style caption (`instructions`) on both models and the voice caption (`voice_caption`, for voice `none`) on
@@ -96,6 +98,8 @@ Muse. Earlier versions of the model are not read.
   `<model.gguf> <dump dir>...`, with the plain kernels under `IRODORI_KERNELS=plain` and at a precision under
   `IRODORI_PRECISION=bf16` or `int8`; `tests/meta.h` reads a dump's `meta.json` and `tests/bounds.h` holds each
   precision's bounds. `kernels-check` compares the CPU's kernels with the plain ones at every precision and weight type.
+  `python3 tests/worker-check.py build/irodori-cpu MF.gguf [RF.gguf]` checks memory modes, errors, worker recovery
+  and the PCM across a partial frame.
   `signature-check` and `update-check` check what `update` checks a release with, on `tests/data/signature`, which
   `tests/make-signature-data.py` writes: Wycheproof's P-256 vectors, OpenSSL's verdicts, SHA-512 digests, SSH
   signatures of throwaway keys and fake releases.
@@ -720,6 +724,27 @@ through receiving end. The times include PCM transfer and exclude startup. The p
 | 25.76 s | low, 64 frames | 452.8 | 31.2 | 12.962 |
 
 All 21 PCM streams and WAV files matched the pre-port worker (binary a4ebcf6ab26f) byte for byte.
+
+### Low startup and bounded decoding on Muse
+
+2026-12-16 JST, booted 05:56:48 JST, AMD EPYC 9D25, AVX-512F/BW/VL with VNNI, GCC 13.3 Release. Local
+659f24e with the changes above (A, binary 6375792cd09d) and this tree (B, 7a1a21d01d69). Same model and
+voice as above, seed 42, int8, two threads. Each worker took the short, medium and long sentences in order.
+Four rounds with the order reversed in the second and fourth, steal 0.51 to 1.02%. Medians of VmHWM at
+ready and after each request, smaps_rollup RSS 2.5 s after the last, and long request time through end.
+
+| Worker | Ready peak MiB | 2.16 s | 9.40 s | 25.76 s | Idle MiB | Long request s |
+|---|---|---|---|---|---|---|
+| A resident | 804.3 | 845.1 | 1,162.4 | 1,887.7 | 755.7 | 12.716 |
+| B resident | 804.1 | 835.6 | 869.0 | 908.8 | 752.1 | 10.531 |
+| A low | 388.5 | 406.1 | 524.9 | 1,258.9 | 32.5 | 14.016 |
+| B low | 99.9 | 406.0 | 421.0 | 453.2 | 34.3 | 12.162 |
+
+Low reached ready in 0.971 and 0.282 s. Including the first sentence B was slower in both AB runs and
+faster in both BA runs. The page cache was left alone. Low `say` on the long sentence peaked at 1,255.8 and
+452.5 MiB. With all other changes held fixed, reusing attention buffers took long low sampling from
+5.190 to 4.381 s, 48.4 to 57.3% of the two-thread VNNI peak of 598.1 G ops/s. The WAV files matched across
+builds and modes. See the local results/NEON-FIX-2026-12-16.md for the order and individual runs.
 
 ### The DiT's attention
 

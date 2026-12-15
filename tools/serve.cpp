@@ -1,8 +1,8 @@
 // The commands worker and say.
 //
 //   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--codec-chunk-frames N] [--idle-release-seconds N]
-//                            [--threads N] [--precision f32|bf16|int8] [request options]
-//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--threads N] [--precision P] [request options]
+//                            [--memory-mode resident|low] [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--memory-mode resident|low] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
 // `ready` line, then for each {"type":"synthesize","id","text","voice",...options} its `chunk` lines (base64 of 16-bit
@@ -21,10 +21,14 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <poll.h>
 #include <unistd.h>
 
@@ -57,6 +61,7 @@ struct CommandLine {
     int chunk_frames = 0;
     int idle_seconds = 2;
     Precision precision = Precision::F32;
+    std::optional<MemoryMode> memory_mode;
 };
 
 CommandLine parse(int argc, char ** argv) {
@@ -96,6 +101,9 @@ CommandLine parse(int argc, char ** argv) {
                 o.idle_seconds > std::numeric_limits<int>::max() / 1000) {
                 throw RequestError("invalid_argument", "--idle-release-seconds needs an integer from 0 to 2147483", "idle_release_seconds");
             }
+        } else if (a == "--memory-mode") {
+            if (!has_inline && i + 1 >= argc) throw RequestError("invalid_argument", "--memory-mode needs resident or low", "memory_mode");
+            o.memory_mode = parse_memory_mode(value());
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
         } else if (a == "--precision") {
@@ -191,7 +199,8 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     synth.release_speaker_encoder();
     std::string names;
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
-    say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
+    say("{\"type\":\"ready\",\"protocol\":4,\"memory_mode\":" + json_string(synth.low_memory() ? "low" : "resident") +
+        ",\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
         ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "]}}");
     std::random_device device;
     std::string pending, line;
@@ -275,12 +284,23 @@ int serve(int argc, char ** argv) {
     const std::string command = argv[1];
     try {
         const CommandLine o = parse(argc, argv);
+        const MemoryMode mode = o.memory_mode ? *o.memory_mode : memory_mode_from_env();
+#if defined(__GLIBC__)
+        // These settings affect the entire process. Apply them once, before mapping the model.
+        if (mode == MemoryMode::Low) {
+            mallopt(M_ARENA_MAX, 1);
+            mallopt(M_TRIM_THRESHOLD, 4096);
+            mallopt(M_MMAP_THRESHOLD, 16384);
+            mallopt(M_TOP_PAD, 0);
+        }
+#endif
         if (o.threads > 0) set_threads(o.threads);
         const char * why = nullptr;
         const Kernels kernels = select_kernels(o.precision, &why);
-        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads\n", kernels.name, why, precision_name(kernels.precision), threads());
+        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads, memory_mode=%s\n", kernels.name, why, precision_name(kernels.precision),
+                     threads(), mode == MemoryMode::Low ? "low" : "resident");
         const Gguf model(model_file(o.model));
-        Synthesizer synth(model, kernels);
+        Synthesizer synth(model, kernels, mode);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {

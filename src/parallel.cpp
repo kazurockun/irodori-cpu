@@ -28,13 +28,15 @@ public:
         for (std::thread & t : threads_) t.join();
     }
 
-    void run_each(int workers, void (*call)(void *, int64_t), void * ctx) {
+    void run_each(void (*call)(void *, int64_t), void * ctx) {
         std::lock_guard<std::mutex> job(job_);
-        const int helpers = workers - 1;
+        const int helpers = (int) threads_.size();
         {
             std::lock_guard<std::mutex> lock(m_);
-            while ((int) threads_.size() < helpers) threads_.emplace_back([this, id = (int) threads_.size()] { loop(id); });
-            call_ = call; ctx_ = ctx; n_ = workers; helpers_ = helpers; each_ = true;
+            call_ = call;
+            ctx_ = ctx;
+            helpers_ = helpers;
+            each_ = true;
             next_.store(0, std::memory_order_relaxed);
             active_.store(helpers, std::memory_order_relaxed);
             generation_++;
@@ -116,6 +118,6 @@ Pool & pool() {
 bool in_parallel() { return t_in_parallel; }
 
 void run_parallel(int64_t n, int workers, void (*call)(void * ctx, int64_t i), void * ctx) { pool().run(n, workers, call, ctx); }
-void run_each(int workers, void (*call)(void * ctx, int64_t i), void * ctx) { pool().run_each(workers, call, ctx); }
+void run_each(void (*call)(void * ctx, int64_t i), void * ctx) { pool().run_each(call, ctx); }
 
 }  // namespace irodori

@@ -46,7 +46,7 @@ int main(int argc, char ** argv) {
         const Gguf model(argv[1]);
         auto t0 = std::chrono::steady_clock::now();
         Dit dit(model, kernels);
-        Sampler sampler(dit, model);
+        Sampler sampler(model);
         std::printf("loaded the DiT in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         bool ok = true;
         for (int a = 2; a < argc; a++) {
@@ -102,7 +102,7 @@ int main(int argc, char ** argv) {
                 }
                 std::vector<float> out;
                 t0 = std::chrono::steady_clock::now();
-                const std::vector<float> v = sampler.velocity(p, truncated, s, times, (int) k, g, tags, &out);
+                const std::vector<float> v = sampler.velocity(dit, p, truncated, s, times, (int) k, g, tags, &out);
                 seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 const size_t branches = out.size() / n;
                 if (k == 0 && !blocks.data.empty()) {
@@ -136,7 +136,7 @@ int main(int argc, char ** argv) {
                 std::printf("  the sampler ran %zu guided branches and the official %zu\n", row, outs.data.size() / n);
                 ok = false;
             }
-            const std::vector<float> x = sampler.sample(p, noise.data, s, (int) steps, g, tags);
+            const std::vector<float> x = sampler.sample(dit, p, noise.data, s, (int) steps, g, tags);
             const double dx = snr(x.data(), xs.data.data() + (steps - 1) * n, n);
             std::printf("  sampled latent SNR %6.1f dB; %.3f s per step\n", dx, seconds / steps);
             // A wrong operation gives a few dB (speech.cpp's irodori-dit-check, whose bounds these are); strong guidance

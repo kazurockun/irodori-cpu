@@ -36,10 +36,14 @@ const char * const kSectionWeights[] = {"text", "text", "speaker", "speaker", "c
 
 }  // namespace
 
-Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep) {
-    const std::string flow = m_.str("irodori-tts.flow");
+bool Dit::is_meanflow(const Gguf & model) {
+    const std::string flow = model.str("irodori-tts.flow");
     if (flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
-    meanflow_ = flow == "meanflow";
+    return flow == "meanflow";
+}
+
+Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep) {
+    meanflow_ = is_meanflow(model);
     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
     heads_ = (int64_t) m_.u64("irodori-tts.dit.num_heads");
     layers_ = (int64_t) m_.u64("irodori-tts.dit.num_layers");
