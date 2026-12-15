@@ -8,13 +8,15 @@ Muse. Earlier versions of the model are not read.
 ## What it is for
 
 - Throughput, not latency: what counts is when a sentence, or the last of many, is done. Sentences are synthesized one
-  after another, each in one pass and decoded whole; nothing streams.
+  after another, each sampled in one pass and decoded whole by default. The experimental worker flag
+  `--codec-chunk-frames` lets a player start during decoding. The worker releases codec buffers after two seconds
+  without input by default. `--idle-release-seconds N` sets this interval and zero keeps the buffers.
 - A voice is computed once: what the reference recording gives is kept in a voice file and reused for every sentence.
 - A text with v5's tags (`[笑い]` and the scoped ones) in the voice of a reference, or without one (voice `none`), with
   the style caption (`instructions`) on both models and the voice caption (`voice_caption`, for voice `none`) on
   v5-Small, whose MF version was not trained with it and refuses it. v5-Small runs speech.cpp's guidance with the
   file's defaults: the text, tag, speaker, voice caption and style branches as rows of one DiT pass.
-- Continuations of speech (`original_text`, a `chunk` request), the chaining of a long text and streaming are left
+- Continuations of speech (`original_text`, a `chunk` request), the chaining of a long text and incremental text input are left
   out; a request for them gets the error `unsupported`.
 - `--precision` chooses what the DiT's and the codec's matrix products multiply, once for a run: `f32` (the default)
   the file's weights as they are, summed in float32; `bf16` weights and each product's input rounded to BF16
@@ -26,7 +28,7 @@ Muse. Earlier versions of the model are not read.
   `irodori-tts.caption_condition`). It reads the F16 and Q8_0 GGUF files speech.cpp 0.16.0
   makes of them (`Irodori-TTS-1.3B-MF-v5-F16.gguf`, `Irodori-TTS-1.3B-v5-F16.gguf` and their Q8_0 files) with its own
   reader; nothing of ggml is linked. A Q8_0 file runs at every precision: int8 rounds its values again to a scale for
-  each row, and f32 keeps them in half precision.
+  each row, and f32 rounds them to half precision before multiplication.
 - It needs nothing of speech.cpp to run: `irodori-cpu pull` fetches those files from the repositories, revisions and
   SHA-256 that speech.cpp 3df264c's catalog pins (`tools/models.cpp`), into speech.cpp's model folder so that the two
   share them, and `irodori-cpu voice` makes voice files as `speech voice` does, the same file for the same latent.
@@ -46,7 +48,7 @@ Muse. Earlier versions of the model are not read.
   precision. `src/numeric.h`: the rounding to half precision and BF16 and the int8 quantization that every set shares,
   so that the plain kernels multiply the same values.
 - `src/stages.*`: each request stage's time and multiply-adds, which the worker's `end` line gives.
-- `src/codec.*`: the codec's decoder, a sentence's latent to its samples at once.
+- `src/codec.*`: the codec's decoder, a sentence's latent to its samples at once or in overlapping ranges.
 - `src/dit.*`: the DiT: a sentence's condition keys and values once (`prepare`), the time condition and its AdaLN
   modulation once per time, and the velocity of a step for each guided branch, the branches as rows of one pass.
 - `src/sampler.*`: the steps: MeanFlow, or the rectified flow with speech.cpp's guidance (its branches, scales, time
@@ -99,12 +101,13 @@ Muse. Earlier versions of the model are not read.
 - `skills/`: the agent skills; `.claude/skills` and `.agents/skills` link to it.
 - `bench/`: measurements: `speechcpp-baseline.sh` (speech.cpp's worker on v5-Small-MF), `small-runs.sh` (v5-Small
   against speech.cpp's worker, and v5-Small-MF again), `muse-worker.sh` (this worker on Muse's VM),
+  `host.py` (the CPU model for each run), `ttfa.py` (first PCM, estimated onset, playback margins and WAV comparison),
   `worker-bench.py` (a worker given one request after another, summing its stages), `timed.py` (wall time, peak memory and
   steal), `peak.cpp` (the host's FMA, vdpbf16ps, vpdpbusd and memory peaks), `share.py` (each stage's share of them),
   `cer.py` (the CER of a worker's speech on speech-bench's sentences, heard by qwen3-asr-1.7b), `precision-runs.sh`
   (every precision's speed, memory and CER), `load-probe.py` (the disk's read speed and a worker's load and first
-  requests from a dropped page cache, a prefetched one and a warm one) and `release-runs.py` (published releases'
-  workers on the same sentences, in turn).
+  requests from a dropped page cache, a prefetched one and a warm one, and with `--resident` its RSS before and after
+  an idle interval) and `release-runs.py` (published releases' workers on the same sentences, in turn).
 
 Build with `cmake -B build && cmake --build build -j`.
 
@@ -462,6 +465,107 @@ every thread and converted 16 at a time. The audio and voice files came out equa
 From disk, the page cache dropped, a Q8_0 load took 4.55 s before and after: the disk (about 370 MB/s) sets the
 pace, and `madvise(MADV_WILLNEED)` over the file gained nothing, so it was not kept.
 
+### Worker memory and startup on Muse
+
+On Muse (2026-12-14, booted 12:49:28 UTC, Linux 7.0.0-56-generic, AMD EPYC 9D25, AVX-512F/BW/VL, BF16 and VNNI,
+GCC 13.3 Release), 659f24e and the change here alternately, three rounds. v5-Small-MF Q8_0, AVX-512 int8, two threads,
+four steps, voice none, seed 1. Before each process, POSIX_FADV_DONTNEED on just the model file, mincore 0% cached.
+The worker read the two sentences of `bench/load-probe.py --resident`, then the first again after 2.5 seconds without
+input. Medians from process start to ready and from sending each request to its end, RSS from /proc, steal 0.7 to
+1.1%. The host's two-thread peaks were 237.7 GFLOPS of float32 FMA, 328.0 GFLOPS of vdpbf16ps, 668.5 G ops/s of
+vpdpbusd and 22.3 GB/s of reads. On the 9 s sentence, sampling reached 48% of the int8 peak in both builds and the
+decoder 58% and 57%.
+
+| Worker | Before | After |
+|---|---|---|
+| Time to ready / CPU time | 6.014 / 3.04 s | 5.209 / 2.20 s |
+| Read to ready / during first request | 1,066 / 39 MB | 963 / 0.1 MB |
+| Peak RSS through ready | 1,951 MiB | 804 MiB |
+| RSS at ready | 1,066 MiB | 722 MiB |
+| First sentence (1.92 s of speech) / RSS after | 1.028 s / 1,162 MiB | 0.952 s / 812 MiB |
+| Second sentence (9.00 s) / RSS after | 4.290 s / 1,481 MiB | 4.334 s / 1,126 MiB |
+| Idle RSS | 1,481 MiB | 731 MiB |
+| First sentence again | 0.770 s | 0.848 s |
+| Peak RSS through all three requests | 1,951 MiB | 1,127 MiB |
+
+The text encoder's matrices occupied 453.25 MiB and the duration predictor's 50.88 MiB in the packed layout. On
+AVX-512 the Q8_0 matrices of these, the caption encoder and the speaker encoder are now kept as transposed blocks
+(240.79 MiB for text and 27.20 MiB for duration) and expanded to the same half values one tile at a time. The
+DiT's 358.54 MiB and decoder's 62.88 MiB at int8 include the scales and corrections. The speaker encoder's 115.83
+MiB used to stay even for voice none. Only a voice from a latent needs it, and all the worker's voices share the
+encoder until ready. The caption encoder is still packed on the first caption.
+
+Each packed matrix releases its own complete pages of the file mapping. Copying the adjacent norms, biases and snake
+parameters while loading costs under 1 MiB and avoids reading the surrounding matrices again. Even with MADV_RANDOM
+on the embeddings, the first sentence used to read 31.5 to 227.9 MB more from disk. The two float32 decoder buffers
+and two sets of int8 inputs and scales together hold about 46.5 MB per decoded second. They are reused until two
+seconds without input. Reallocating them and expanding the text weights cost time on the repeated short sentence.
+Every worker PCM sample agreed with 659f24e, including after the idle interval.
+
+One `say` per process on the same two sentences and settings, six runs of each build per sentence, steal 0.35 to
+1.18%. First three rounds alternating builds on one sentence then the other, then three rounds of the short one alone
+and three of the longer alone with the builds in reverse order. Medians over all six, wall time from launching the
+command through writing the WAV and exiting, synthesis the sum of its three reported times.
+
+| Speech | Build | Wall | Synthesis | Reads | Peak RSS |
+|---|---|---|---|---|---|
+| 1.92 s | Before | 17.70 s | 0.90 s | 1,078 MB | 2,038 MiB |
+| 1.92 s | After | 15.60 s | 1.04 s | 982 MB | 813 MiB |
+| 9.00 s | Before | 22.38 s | 4.29 s | 1,090 MB | 2,038 MiB |
+| 9.00 s | After | 20.29 s | 4.60 s | 1,000 MB | 1,130 MiB |
+
+The disk slowed during the runs. On the short sentence the first three rounds took 17.41 s before and 19.20 s
+after, the next three 20.19 and 12.42 s. The change in reads was consistent, the one-shot wall time gain was not.
+The WAV files agreed byte for byte (92,160 and 432,000 samples, RMS 0.15368 and 0.14392 relative to full scale).
+The short sentence also matched at f32 and bf16 with this Q8_0 file and at int8 with both a voice file and style.
+The official stage dumps were unavailable on this VM.
+
+Three more alternating rounds of `say` on each sentence without dropping the cache on the same boot (steal 0.51 to
+1.26%) took 2.53 to 1.93 s on the short one and 6.35 to 6.09 s on the longer one, medians before and after. Reads
+were 0 to 293.5 MB across runs, so these are restarts with a varying share of the model cached.
+
+With a voice made by 659f24e from its own `say --voice none --seed 3` on the reference text in
+`bench/speechcpp-baseline.sh`, `bench/timed.py` and `bench/worker-bench.py` on the same short, longer and short
+sentences in succession, seeds 0 to 2 (13.5 s of speech), no idle interval or cache drop, three alternating rounds
+on this boot (steal 0.67 to 0.89%). Peak RSS fell from 2,038 to 1,154 MiB, RTFx was 2.126 and 2.119, and load time
+ranged from 1.7 to 3.2 s before and 1.8 to 2.8 s after.
+
+### Synthesis on Muse after the memory changes
+
+Muse on 2026-12-15 JST, booted 01:14:19 JST, AMD EPYC 9D25, four vCPUs, GCC 13.3 Release, AVX-512F/BW/VL with VNNI
+and BF16. The baseline is 659f24e with the worker memory changes above (patch SHA-256 starts with 81655f68bba6).
+v5-Small-MF Q8_0 at int8, four steps, the same reference voice as above. Three Japanese sentences of 5, 12 and 32
+tokens with seeds 0, 1 and 2 gave 2.20, 5.16 and 13.28 s of speech. Times run from sending each request through
+receiving its PCM and end line. Loading and writing the WAV are outside them.
+
+Three runs of the baseline per thread count in varying order gave RTFx 1.560, 2.167, 1.988 and 1.949 on one to
+four threads. Peak RSS was 1,325 to 1,337 MiB, steal 0.56 to 1.29%. At two threads the median text, sampling and
+codec times were 0.3615, 3.272 and 5.795 s. The same boot gave 665.5 G ops/s of vpdpbusd and 19.3 GB/s of reads
+on two threads. Sampling reached 53% and the codec 59% of that instruction's peak, including the time spent on
+other work. Text took 0.069 s on the short sentence and 0.212 s on the long one.
+
+At 96 and 192 channels the snake and int8 rounding now keep a row's vectors through the maximum and the conversion.
+The DiT reuses the outputs of its linear layers across blocks within a step. A single branch appends its conditions to
+the latent's keys and values in place. The Q8_0 expansion reads both halves of the panel directly. On the short
+sentence the text encoder alone took 74.5 ms before and 63.7 ms after, medians of 24 warm calls each.
+Splitting the decoder's last two blocks into overlapping windows gave no gain on reused buffers and was left out.
+
+Five alternating pairs of workers at two threads, each reading the three sentences twice back to back with the same
+seeds. The first pass grows the buffers from the short sentence to the long one. The second reuses them. No cache
+drop. Medians of each column, steal 0.46 to 1.02%.
+
+| Pass | Build | Short | Medium | Long | All | RTFx | Text | Sampling | Codec |
+|---|---|---|---|---|---|---|---|---|---|
+| First | Before | 1.090 s | 2.355 s | 6.281 s | 9.839 s | 2.098 | 0.350 s | 3.225 s | 6.117 s |
+| First | After | 1.003 s | 2.191 s | 5.929 s | 9.167 s | 2.252 | 0.317 s | 3.049 s | 5.737 s |
+| Second | Before | 0.973 s | 2.102 s | 5.578 s | 8.742 s | 2.361 | 0.338 s | 3.231 s | 5.117 s |
+| Second | After | 0.895 s | 1.953 s | 5.322 s | 8.176 s | 2.524 | 0.301 s | 3.057 s | 4.714 s |
+
+The two passes together took 18.34 to 19.45 s before and 17.13 to 17.79 s after, medians 18.518 and 17.311 s for
+41.28 s of speech. Peak RSS was 1,358 and 1,355 MiB. All 30 pairs of worker WAVs agreed byte for byte. With fixed
+synthetic inputs, the float32 outputs at each DiT block (one and three branches), each decoder block and the final
+outputs also agreed byte for byte at int8, bf16 and f32. The official dumps were unavailable on this VM.
+
 ### Codec
 
 Where the codec's time went, timed around each of its operations on the development machine under `CPUQuota=150%`
@@ -537,6 +641,59 @@ layer back for it. At f32 the next unit's snake would need another buffer of the
 work as before. The values are again their parts' to the bit and the audio the same byte for byte. Alternately with
 644403c, 3 rounds each, int8: under `CPUQuota=150%` with 2 threads RTFx 4.700 to 4.841 (codec 19.77 to 18.87 s), on 4
 threads 6.829 to 6.956 (codec 13.10 to 12.67 s); the rounds were within 0.4%, and the peak memory stayed at 2,140 MiB.
+
+### Time to first audio on Muse
+
+On 2026-12-15 JST, booted 04:36:18 JST, Intel Xeon Platinum 8321HC, AVX-512F/BW/VL and VNNI, GCC 13.3 Release,
+two threads at int8. The baseline was 659f24e with the local memory and speed changes (diff SHA-256 bbdaafad4e88).
+`bench/ttfa.py` alternated it with the range decoder at `--codec-chunk-frames 8` for three rounds on one boot,
+steal 1.41 to 1.92%. Each process warmed up on the first line, then read the three sentences of the speed run
+with the same synthetic reference (266 latent frames), seeds 0, 1 and 2, v5-Small-MF Q8_0 at four steps.
+Medians from sending each request to decoding the first base64 PCM in the client, then to receiving end.
+
+| Speech | Whole, first PCM | Ranges, first PCM | Whole, end | Ranges, end |
+|---|---|---|---|---|
+| 2.20 s | 2.784 s | 1.397 s | 2.785 s | 2.862 s |
+| 5.16 s | 5.977 s | 2.473 s | 5.983 s | 6.585 s |
+| 13.28 s | 16.272 s | 6.456 s | 16.299 s | 17.576 s |
+
+The 20.64 s of speech took 24.94 and 27.19 s (RTFx 0.828 and 0.759), peak RSS 1,332 and 804 MiB. The decoder
+needs up to eight latent frames either side, then five, six, nine and 22 rows at the four upsamplers' inputs.
+Trimming before each upsampler held the extra decoder multiply-adds to 15.6% over the three sentences. The
+two-thread peak was 172.9 G ops/s of vpdpbusd and 12.6 GB/s of reads. Sampling reached 84% and 80% of that
+instruction's peak, decoding 82% and 88%. Range decoding time includes writing the PCM to the pipe.
+
+All nine PCM pairs matched byte for byte. The first 10 ms window above -45 dBFS RMS began 230 to 250 ms into
+the audio. A player starting with the first chunk would have run dry on one long request. Its ninth subsequent
+chunk arrived 710 ms past its playback deadline. The other eight requests stayed ahead. No device was timed.
+
+On 2026-12-15, booted 03:01:13 UTC, Muse on AMD EPYC 9D25, AVX-512F/BW/VL with VNNI and BF16, GCC 13.3 Release.
+Both runs used the same binary (659f24e with the local changes, binary SHA-256 starts with a4ebcf6ab26f),
+v5-Small-MF Q8_0 at int8, two threads, four steps. Only the second worker of each pair had
+`--codec-chunk-frames 8`. Each worker warmed up on its first sentence. Steal was 0.38 to 0.85%.
+With the same three sentences, synthetic voice and seeds as on Xeon, three alternating rounds gave median
+first PCM times of 895, 2,394 and 5,939 ms whole and 451, 881 and 2,410 ms in ranges. The first sample
+at 1% of full scale (absolute PCM16 value at least 328) came 219.5, 247.3 and 244.2 ms into the audio.
+
+With a different fixed voice and 100 distinct short sentences (1.04 to 2.20 s, 169.32 s in all), four
+alternating pairs of 25 sentences, seeds 0 to 24 per pair. Each cell gives the median and nearest-rank p95
+of 100 requests. Onset assumes playback as chunks arrive and includes any stalls up to the first sample
+at 1% of full scale. It excludes device latency. No chunk missed its deadline. All 109 WAV pairs matched.
+
+| Decoding | First PCM | Onset | End | Peak RSS, median |
+|---|---|---|---|---|
+| Whole | 719 / 964 ms | 750 / 990 ms | 720 / 965 ms | 855 MiB |
+| 8 frames | 396 / 571 ms | 428 / 592 ms | 802 / 1,076 ms | 804 MiB |
+
+The leading audio below the threshold lasted 29.3 ms at the median and 61.7 ms at p95. Keeping 30 ms before
+onset would save nothing on 52 sentences. Whole and range decoding took 73.59 and 81.27 s through the end
+lines, RTFx 2.30 and 2.08. The two-thread peaks were 632.8 G ops/s of vpdpbusd and 17.8 GB/s of reads.
+Sampling reached 60% and 57% of the instruction peak, decoding 72% and 70%.
+
+With eight frames, after two short sentences and 2.5 s without input, median RSS from smaps_rollup was
+749.9 MiB with the default timeout and 755.6 MiB with `--idle-release-seconds 0` (three alternating pairs,
+peak RSS 804 MiB, steal 0.17 to 0.96%). First PCM on repeating the first sentence took 433 and 462 ms.
+In these runs retaining the buffers showed no speed advantage. PCM matched across the wait and both settings.
 
 ### The DiT's attention
 
@@ -633,16 +790,17 @@ within the caption. A voice file from one 12.04 s candidate is 39,168 bytes.
 
 - f32 became 1.5% slower than cf00caf during the cleanup before the precisions (above); the cause is not found.
 - int8's products ran at 29 to 46% of vpdpbusd's peak with a scale for each block, before the codec's units were
-  fused and the scales went to rows; bf16's at 43 to 66% of vdpbf16ps's (above). Neither is measured again.
+  fused and the scales went to rows. On Muse the whole int8 codec reached 59% after both changes (above).
+  The bf16 products reached 43 to 66% of vdpbf16ps's peak before fusion and have yet to be measured again.
 - On mf-long the predicted length is 611 frames where the official code gives 610.
 - On Muse the codec still takes 61 to 64% of a long text's time with 0.1.2 (above), and Muse runs at 0.42 to 0.45 of
   the development machine's speed under `CPUQuota=150%`: each of its vCPUs computes and reads memory at about 0.4 of
   that machine's core (the probe above), so a gain there carries over. perf on the development machine put the int8 products at 64% of the time, the snakes with the
   rounding of the products' inputs at 13% and the attention at 7%; the int8 tile was fastest at its 6 rows of 4 to 8
   (the codec of mf-long 2.34 s against 2.42 to 2.62 s on 4 threads).
-- On Muse a load from disk takes the bytes it packs (about 1.04 GB) over the disk's speed: about 6 s in its burst and
-  13 to 21 s at its 55 MB/s after it, and the balloon leaves no room to keep the file cached; fewer bytes are what
-  would make it faster. The embedding rows are read alone since 14339e6, not yet measured on Muse. Why one `say` of
+- On Muse a cold load is still limited by disk reads. At int8 the decoder packs 249 MiB of float32 weights into
+  63 MiB. Reusing that exact packed representation across runs would save about 186 MiB of reads, provided a cache
+  can be checked against the model and the kernel layout without reading those same weights again. Why one `say` of
   0.1.0 took 14 s where a worker was ready in 5.2 s is not known.
 
 ## Code

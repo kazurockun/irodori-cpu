@@ -36,7 +36,7 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
 }  // namespace
 
 Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
-    : m_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
+    : m_(model), k_(kernels), text_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
       codec_(model, kernels) {
     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
     tail_.window = (int) m_.u64("irodori-tts.tail.window");
@@ -52,15 +52,13 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
         style_max_tokens_ = (int64_t) m_.u64("irodori-tts.style.max_tokens");
     }
     if (!m_.boolean("irodori-tts.duration.null_speaker")) throw std::runtime_error("the model has no null speaker, which the voice none speaks with");
-    // The packed copies hold the weights now. Kept, the file's pages raised the worker's peak resident memory to
-    // 4.33 GiB with a model file of 1.92 GB (development machine, 2026-12-10), against Muse's 5.5 GiB in all.
-    m_.release();
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
     Voice v;
-    v.speaker = speaker_.encode(latent);
-    v.tokens = (int64_t) v.speaker.size() / speaker_.dim();
+    if (!speaker_) speaker_.emplace(m_, k_);
+    v.speaker = speaker_->encode(latent);
+    v.tokens = (int64_t) v.speaker.size() / speaker_->dim();
     return v;
 }
 
@@ -71,7 +69,7 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     }
     if (file.str("irodori-tts-voice.source") == "embedding") {
         const Tensor & t = file.tensor("speaker");
-        if (t.ne[0] != speaker_.dim()) throw std::runtime_error(path + "'s speaker condition does not fit the model");
+        if (t.ne[0] != (int64_t) m_.u64("irodori-tts.speaker.dim")) throw std::runtime_error(path + "'s speaker condition does not fit the model");
         Voice v;
         v.speaker.assign(t.f32(), t.f32() + t.elements());
         v.tokens = t.ne[1];
@@ -82,7 +80,8 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     return voice_from_latent(std::vector<float>(t.f32(), t.f32() + t.elements()));
 }
 
-Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice) {
+Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, int chunk_frames, const Audio & send) {
+    if (chunk_frames < 0 || (chunk_frames > 0 && !send)) throw std::invalid_argument("chunked decoding needs a positive size and an audio sink");
     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
     const bool reference = voice.tokens > 0;
     if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
@@ -175,10 +174,20 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Codec);
     // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
-    const int decoded = std::min(length.frames, (int) ((samples + codec_.hop() - 1) / codec_.hop()) + codec_.reach());
+    const int64_t hop = codec_.hop(), frames = (samples + hop - 1) / hop;
+    const int64_t decoded = std::min<int64_t>(length.frames, frames + codec_.reach());
     x.resize((size_t) decoded * latent_dim_);
-    out.samples = codec_.decode(x);
-    out.samples.resize((size_t) samples);
+    if (chunk_frames == 0) {
+        out.samples = codec_.decode(x);
+        out.samples.resize((size_t) samples);
+    } else {
+        for (int64_t first = 0; first < frames; first += chunk_frames) {
+            const int64_t end = std::min(frames, first + chunk_frames);
+            auto part = codec_.decode_range(x, first, end);
+            if (end == frames) part.resize((size_t) (samples - first * hop));
+            send(part);
+        }
+    }
     out.codec_seconds = seconds_since(t0);
     scope.reset();
     return out;

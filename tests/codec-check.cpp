@@ -2,13 +2,15 @@
 // reference/irodori-tts-v5/dump.py: the final latent (dit_x's last step) in, each stage whose dump is there and the
 // samples out. Then it times a decode without the checks. IRODORI_KERNELS=plain runs the plain kernels, IRODORI_PRECISION=bf16 or int8 that precision.
 //
-// usage: codec-check <model.gguf> <dump dir>...
+// usage: codec-check <model.gguf> [<dump dir>...]    Without dumps, check range decoding on a synthetic latent.
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 
 #include "bounds.h"
@@ -42,11 +44,32 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void check_ranges(const Codec & codec) {
+    const int r = codec.reach(), frames = 2 * r + 5;
+    std::vector<float> latent((size_t) frames * codec.latent_dim());
+    std::mt19937 rng(123);
+    std::normal_distribution<float> noise;
+    for (float & x : latent) x = noise(rng);
+    const auto whole = codec.decode(latent);
+    if (whole.size() != (size_t) frames * codec.hop()) throw std::runtime_error("wrong sample count");
+    // The single frame in the middle needs both margins. The end ranges need the model's own padding.
+    int first = 0;
+    for (int end : {1, r + 2, r + 3, frames - 1, frames}) {
+        const auto part = codec.decode_range(latent, first, end);
+        if (part.size() != (size_t) (end - first) * codec.hop() ||
+            std::memcmp(part.data(), whole.data() + first * codec.hop(), part.size() * sizeof(float))) {
+            throw std::runtime_error("codec differs at frames [" + std::to_string(first) + ", " + std::to_string(end) + ")");
+        }
+        first = end;
+    }
+    std::printf("reach %d, %zu samples match byte for byte\n", r, whole.size());
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <model.gguf> <dump dir>...\n", argv[0]);
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <model.gguf> [<dump dir>...]\n", argv[0]);
         return 2;
     }
     try {
@@ -57,6 +80,7 @@ int main(int argc, char ** argv) {
         auto t0 = std::chrono::steady_clock::now();
         const Codec codec(model, kernels);
         std::printf("loaded the codec in %.2f s\n", seconds_since(t0));
+        if (argc == 2) check_ranges(codec);
         bool ok = true;
         for (int a = 2; a < argc; a++) {
             const std::string dir = argv[a];

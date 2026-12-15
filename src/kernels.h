@@ -22,7 +22,8 @@ enum class Precision { F32, BF16, Int8 };
 const char * precision_name(Precision p);
 Precision parse_precision(const std::string & name);
 
-enum class Format { F32, F16, BF16, Int8 };
+// Q8_0 is for linear layers used once per sentence. It multiplies the same F16 values as an expanded weight.
+enum class Format { F32, F16, BF16, Int8, Q8_0 };
 
 /** The format the weight of a file's `type` is packed in at precision `p`; f32 keeps a Q8_0 weight in half precision. */
 Format format_for(Precision p, DType type, const std::string & name);
@@ -107,6 +108,9 @@ struct Kernels {
     void (*swiglu)(float * a, const float * b, int64_t n);
 
     void (*sigmoid_gate)(float * y, const float * g, int64_t n);
+
+    /** Free the calling thread's full-length product inputs between batches of requests. */
+    void (*release_scratch)() = nullptr;
 };
 
 const Kernels & plain_kernels();

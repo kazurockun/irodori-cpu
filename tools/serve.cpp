@@ -1,6 +1,7 @@
 // The commands worker and say.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--codec-chunk-frames N] [--idle-release-seconds N]
+//                            [--threads N] [--precision f32|bf16|int8] [request options]
 //   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
@@ -12,15 +13,20 @@
 // Messages about the run go to stderr.
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include "error.h"
 #include "models.h"
@@ -48,6 +54,8 @@ struct CommandLine {
     std::map<std::string, std::string> voices;
     std::vector<std::pair<std::string, std::string>> flags;  // option name, its text ("" for a boolean alone)
     int threads = 0;
+    int chunk_frames = 0;
+    int idle_seconds = 2;
     Precision precision = Precision::F32;
 };
 
@@ -73,6 +81,21 @@ CommandLine parse(int argc, char ** argv) {
             const size_t eq = v.find('=');
             if (eq == std::string::npos || eq == 0) throw std::runtime_error("--add-voice takes NAME=FILE");
             o.voices[v.substr(0, eq)] = v.substr(eq + 1);
+        } else if (a == "--codec-chunk-frames" && std::string(argv[1]) == "worker") {
+            const std::string v = value();
+            const char * end = v.data() + v.size();
+            const auto parsed = std::from_chars(v.data(), end, o.chunk_frames);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || o.chunk_frames <= 0) {
+                throw RequestError("invalid_argument", "--codec-chunk-frames needs a positive integer", "codec_chunk_frames");
+            }
+        } else if (a == "--idle-release-seconds" && std::string(argv[1]) == "worker") {
+            const std::string v = value();
+            const char * end = v.data() + v.size();
+            const auto parsed = std::from_chars(v.data(), end, o.idle_seconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || o.idle_seconds < 0 ||
+                o.idle_seconds > std::numeric_limits<int>::max() / 1000) {
+                throw RequestError("invalid_argument", "--idle-release-seconds needs an integer from 0 to 2147483", "idle_release_seconds");
+            }
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
         } else if (a == "--precision") {
@@ -130,17 +153,49 @@ std::string error_line(const std::string & id, const std::string & code, const s
            "\",\"option\":" + (option.empty() ? std::string("null") : json_string(option)) + ",\"message\":" + json_string(message) + "}}";
 }
 
+// poll cannot see bytes already buffered by getline. Keep the rest of a read here so that queued requests
+// never wait for the idle timeout, even if several lines arrive together.
+bool read_request(std::string & pending, std::string & line, Synthesizer & synth, int idle_seconds) {
+    int timeout = idle_seconds ? idle_seconds * 1000 : -1;
+    line.clear();
+    for (;;) {
+        const size_t end = pending.find('\n');
+        if (end != std::string::npos) {
+            line.append(pending, 0, end);
+            pending.erase(0, end + 1);
+            return true;
+        }
+        line += pending;
+        pending.clear();
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        const int ready = poll(&input, 1, timeout);
+        if (ready == 0) {
+            synth.release_buffers();
+            timeout = -1;
+            continue;
+        }
+        char bytes[8192];
+        const ssize_t n = ready < 0 ? -1 : read(STDIN_FILENO, bytes, sizeof bytes);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) throw std::runtime_error("cannot read a request from stdin");
+        if (!n) return !line.empty();
+        pending.assign(bytes, (size_t) n);
+    }
+}
+
 int worker(const CommandLine & o, Synthesizer & synth, const Options & options, const Gguf & model) {
     const Values defaults = flag_values(o, options);
     std::map<std::string, Voice> voices;
     voices["none"] = Voice{};
     for (const auto & [name, path] : o.voices) voices[name] = synth.load_voice(path);
+    synth.release_speaker_encoder();
     std::string names;
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
     say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
         ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "]}}");
     std::random_device device;
-    for (std::string line; std::getline(std::cin, line);) {
+    std::string pending, line;
+    while (read_request(pending, line, synth, o.idle_seconds)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::string id;
         try {
@@ -174,17 +229,22 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
             if (found == voices.end()) throw RequestError("invalid_argument", "no voice named " + std::get<std::string>(voice->second) + " was added", "voice");
             const uint64_t drawn = ((uint64_t) device() << 32 | device()) & ((1ull << 53) - 1);
             const Request r = options.request(std::get<std::string>(*text), values, drawn);
-            const Synthesizer::Result result = synth.synthesize(r, found->second);
-            const std::vector<int16_t> pcm = pcm16(result.samples);
-            for (size_t at = 0, seq = 0; at < pcm.size(); at += kChunkSamples, seq++) {
-                const size_t n = std::min(kChunkSamples, pcm.size() - at);
-                say("{\"type\":\"chunk\",\"id\":" + json_string(id) + ",\"seq\":" + std::to_string(seq) + ",\"pcm\":\"" +
-                    base64(reinterpret_cast<const uint8_t *>(pcm.data() + at), n * 2) + "\"}");
-            }
+            size_t seq = 0, samples = 0;
+            auto emit = [&](const std::vector<float> & audio) {
+                const auto pcm = pcm16(audio);
+                for (size_t at = 0; at < pcm.size(); at += kChunkSamples, seq++) {
+                    const size_t n = std::min(kChunkSamples, pcm.size() - at);
+                    say("{\"type\":\"chunk\",\"id\":" + json_string(id) + ",\"seq\":" + std::to_string(seq) + ",\"pcm\":\"" +
+                        base64(reinterpret_cast<const uint8_t *>(pcm.data() + at), n * 2) + "\"}");
+                }
+                samples += pcm.size();
+            };
+            const auto result = synth.synthesize(r, found->second, o.chunk_frames, emit);
+            if (!o.chunk_frames) emit(result.samples);
             char times[160];
             std::snprintf(times, sizeof times, ",\"frames\":%d,\"text_seconds\":%.3f,\"sampling_seconds\":%.3f,\"codec_seconds\":%.3f", result.frames,
                           result.text_seconds, result.sampling_seconds, result.codec_seconds);
-            say("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(pcm.size()) +
+            say("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(samples) +
                 ",\"stop\":\"complete\"" + times + stages_json(result.stages) + "}");
         } catch (const RequestError & e) {
             say(error_line(id, e.code, e.option, e.what()));
@@ -198,6 +258,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
 int say_command(const CommandLine & o, Synthesizer & synth, const Options & options) {
     if (o.text.empty() || o.out.empty()) throw std::runtime_error("say needs --text and -o");
     const Voice voice = o.voice.empty() || o.voice == "none" ? Voice{} : synth.load_voice(o.voice);
+    synth.release_speaker_encoder();
     const Request r = options.request(o.text, flag_values(o, options), 0);
     const Synthesizer::Result result = synth.synthesize(r, voice);
     write_wav(o.out, result.samples, synth.sample_rate());

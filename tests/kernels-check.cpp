@@ -57,6 +57,32 @@ Weight weight(DType type, int64_t in, int64_t out, int64_t k, std::mt19937 & g) 
     return w;
 }
 
+// Compare with a materialized snake. Fused residual units and their separate convolutions can otherwise
+// agree even when both round a snake incorrectly.
+bool check_snake_int8(const Kernels & fast, int64_t c) {
+    constexpr int64_t t = 103, out = 32;
+    std::mt19937 g(11);
+    std::normal_distribution<float> unit(0.0f, 1.0f);
+    const Weight w = weight(DType::F32, c, out, 7, g);
+    Packed packed;
+    fast.pack(w.source, Format::Int8, packed);
+    std::vector<float> x(t * c), alpha(c), inv(c), bias(out), work(x.size()), fused(t * out), separate(t * out);
+    // Leave one whole row at zero and vary the lane of the largest value across the other rows.
+    for (int64_t r = 1; r < t; r++) {
+        for (int64_t j = 0; j < c; j++) x[r * c + j] = unit(g);
+        x[r * c + (17 * r) % c] = r % 2 ? 24.0f : -24.0f;
+    }
+    for (int64_t j = 0; j < c; j++) {
+        alpha[j] = 0.5f + std::fabs(unit(g));
+        inv[j] = 1.0f / alpha[j];
+    }
+    fast.snake_conv1d(x.data(), t, {alpha.data(), inv.data()}, work.data(), packed, bias.data(), 3, fused.data());
+    fast.snake(x.data(), work.data(), t, c, alpha.data(), inv.data());
+    fast.conv1d(work.data(), t, packed, bias.data(), 3, separate.data());
+    std::printf("int8 snake, %lld channels: %s\n", (long long) c, fused == separate ? "equal" : "FAILED");
+    return fused == separate;
+}
+
 }  // namespace
 
 int main() {
@@ -76,6 +102,9 @@ int main() {
             std::printf("%s: the plain kernels are the fastest here; nothing to compare\n", precision_name(p));
             continue;
         }
+        if (p == Precision::Int8) {
+            for (int c : {96, 192, 384}) ok = check_snake_int8(fast, c) && ok;
+        }
         const Kernels & plain = plain_kernels();
         for (DType type : {DType::F32, DType::F16, DType::Q8_0}) {
             // in 96 and 1280 are whole blocks; 70 is not, as the speaker encoder's 1996 is not.
@@ -83,7 +112,8 @@ int main() {
                 const char * name;
                 int64_t in, out, k, dilation, stride, t;
             };
-            for (const Shape & s : {Shape{"linear", 1280, 200, 1, 1, 0, 37}, Shape{"linear", 70, 33, 1, 1, 0, 13}, Shape{"conv k7 d3", 96, 64, 7, 3, 0, 50},
+            for (const Shape & s : {Shape{"linear", 1280, 200, 1, 1, 0, 37}, Shape{"linear", 70, 33, 1, 1, 0, 13},
+                                    Shape{"long linear", 96, 49, 1, 1, 0, 199}, Shape{"conv k7 d3", 96, 64, 7, 3, 0, 50},
                                     Shape{"transposed s4", 96, 48, 8, 0, 4, 21}}) {
                 if (type == DType::Q8_0 && (s.in * s.out * s.k) % kQ8Block != 0) continue;
                 if (type == DType::Q8_0 && s.in % kQ8Block != 0) continue;
@@ -105,6 +135,14 @@ int main() {
                     plain.conv1d(x.data(), s.t, b, bias.data(), s.dilation, yb.data());
                 }
                 const double d = snr(ya, yb);
+                if (type == DType::Q8_0 && f == Format::F16 && s.k == 1) {
+                    Packed compact;
+                    fast.pack(w.source, Format::Q8_0, compact);
+                    std::vector<float> yc(ya.size());
+                    fast.conv1d(x.data(), s.t, compact, bias.data(), 1, yc.data());
+                    ok = ok && yc == ya;
+                    std::printf("Q8_0 linear, compact vs expanded: %s\n", yc == ya ? "equal" : "FAILED");
+                }
                 // The summation order alone leaves float32 sums of a thousand products about 120 dB apart; int8's blocks
                 // add in the same order in both, but a transposed convolution's taps do not.
                 const double bound = f == Format::Int8 && !s.stride ? INFINITY : 100;
@@ -145,6 +183,7 @@ int main() {
             for (float & v : x) v = unit(g);
             std::vector<float> fused = x, parts = x, work(x.size()), h(x.size()), y(x.size());
             fast.residual_units(fused.data(), t, units, 2, work.data());
+            if (fast.release_scratch) fast.release_scratch();
             for (const ResidualUnit & u : units) {
                 fast.snake_conv1d(parts.data(), t, u.snake1, work.data(), *u.conv1, u.bias1, u.dilation, h.data());
                 fast.snake_conv1d(h.data(), t, u.snake2, h.data(), *u.conv2, u.bias2, 1, y.data());

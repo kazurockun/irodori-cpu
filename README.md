@@ -32,7 +32,9 @@ irodori-cpu は、日本語の音声合成モデル [Irodori-TTS](https://github
 - **speech.cpp の worker と同じ形式で使えます。** `speech worker` と同じ JSON Lines でやりとりし、voice file も共通です。
 - **公式の実装と照合しています。** テキストの正規化から音声まで、各段階の出力を公式の実装と比べています。
 
-前の音声の続きを話す機能には対応していません。ストリーミングもしません。irodori-cpu は1回のリクエストで60秒までの音声を作ります。長い文章は、skill の `read-aloud.py` が1文ずつ読んで1つのファイルにまとめます。
+1回のリクエストで60秒までの音声を作ります。前の音声の続きを話す機能には対応していません。ソースからビルドした [worker](docs/worker.md#答え) では、1文のサンプリング後、復元できた部分から音声を受け取る実験もできます。長い文章は、skill の `read-aloud.py` が1文ずつ読んで1つのファイルにまとめます。
+
+> この作業版は IRODORI-SLIM (YUKI-VOICE) です。パッチは irodori-cpu v0.1.5 (`659f24e`) を基にしています。同梱の `PR-DESCRIPTION.md` は日本語の下書きです。変更の一部は上流の v0.1.7 に取り込まれ、[Issue #13](https://github.com/nyosegawa/irodori-cpu/issues/13) で gelmanes さんが移植と本番採用を報告しています。下のインストール手順で入るのは上流のリリースです。
 
 > エージェントへ:このリポジトリを渡されて、読み上げや声づくりを頼まれたら、[skills/irodori-cpu/SKILL.md](skills/irodori-cpu/SKILL.md) を読んで、その手順に従ってください。
 

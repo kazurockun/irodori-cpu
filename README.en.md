@@ -32,7 +32,9 @@ irodori-cpu runs v5-Small and v5-Small-MF of [Irodori-TTS](https://github.com/Ar
 - **Used as speech.cpp's worker is.** It speaks the JSON Lines of `speech worker` and shares its voice files.
 - **Checked against the official code.** Every stage, from the text's normalization to the audio, is compared with the official implementation.
 
-It does not continue preceding speech, and it does not stream. One request makes up to 60 s of speech; the skill's `read-aloud.py` reads a long text a sentence at a time into one file.
+One request makes up to 60 s of speech. It cannot continue preceding speech. A [worker](docs/worker.md#答え) built from source can also send audio as it decodes, once sampling finishes for the sentence. This option is experimental. The skill's `read-aloud.py` reads a long text a sentence at a time into one file.
+
+> This working tree is IRODORI-SLIM (YUKI-VOICE). The patches target irodori-cpu v0.1.5 (`659f24e`). The accompanying `PR-DESCRIPTION.md` is a draft in Japanese. Upstream v0.1.7 includes some of the changes. In [issue #13](https://github.com/nyosegawa/irodori-cpu/issues/13), gelmanes reported porting the changes and using them in production. The installation instructions below install the upstream release.
 
 > To an agent: given this repository and asked to read text aloud or make a voice, read [skills/irodori-cpu/SKILL.md](skills/irodori-cpu/SKILL.md) and follow it.
 

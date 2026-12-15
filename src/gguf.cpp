@@ -193,15 +193,18 @@ Gguf::~Gguf() {
     if (map_) munmap(map_, size_);
 }
 
-void Gguf::release() const {
-    // The pages of a private read-only file mapping are dropped and read from the file again on the next access.
-    if (map_ && madvise(map_, size_, MADV_DONTNEED) != 0) throw std::runtime_error("cannot release the pages of " + path_);
+void Gguf::release(const Tensor & t) const {
+    // Boundary pages may also hold the next layer's weights or a norm we have yet to copy.
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t begin = ((uintptr_t) t.data + page - 1) & ~(page - 1);
+    const uintptr_t end = ((uintptr_t) t.data + t.bytes) & ~(page - 1);
+    if (end > begin && madvise((void *) begin, end - begin, MADV_DONTNEED) != 0) {
+        throw std::runtime_error("cannot release the pages of " + t.name);
+    }
 }
 
 void Gguf::read_rows_only(const Tensor & t) const {
-    // A fault otherwise reads around its page: on Muse's btrfs, whose readahead is 4 MiB, a request's text stage read
-    // 115 MB for the embedding rows of one sentence, 816 bytes each, and took 2.17 s at the disk's 55 MB/s
-    // (2026-12-14).
+    // A sparse lookup needs one row (816 bytes on v5's Q8_0 file). Muse's btrfs otherwise reads ahead by 4 MiB.
     const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
     const uintptr_t begin = (uintptr_t) t.data & ~(page - 1);
     const uintptr_t end = ((uintptr_t) t.data + t.bytes + page - 1) & ~(page - 1);

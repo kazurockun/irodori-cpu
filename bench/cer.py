@@ -18,6 +18,8 @@ import sys
 import unicodedata
 import wave
 
+from host import cpu_model
+
 prompts_path, out = sys.argv[1], sys.argv[2]
 command = sys.argv[sys.argv.index("--") + 1:]
 prompts = json.load(open(prompts_path, encoding="utf-8"))["prompts"]
@@ -124,4 +126,4 @@ for text, path in takes:
     errors += e
     length += len(said)
     print(json.dumps({"file": os.path.basename(path), "errors": e, "length": len(said), "heard": texts.get(path, "")}, ensure_ascii=False))
-print(json.dumps({"takes": len(takes), "errors": errors, "length": length, "cer": round(100 * errors / length, 2)}))
+print(json.dumps({"cpu": cpu_model(), "takes": len(takes), "errors": errors, "length": length, "cer": round(100 * errors / length, 2)}))

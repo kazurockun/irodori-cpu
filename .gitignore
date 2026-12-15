@@ -1,4 +1,5 @@
 /build/
 /results/
+/bench/__pycache__/
 *.gguf
 *.wav

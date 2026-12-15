@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tarfile
 
+from host import cpu_model
+
 BENCH = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(BENCH)
 RELEASES = "https://github.com/nyosegawa/irodori-cpu/releases/download"
@@ -90,7 +92,7 @@ def main():
     sentences = texts(w)
     with open(os.path.join(out, "env.txt"), "w") as f:
         f.write(f"boot: {subprocess.run(['uptime', '-s'], capture_output=True, text=True).stdout.strip()}\n")
-        f.write(next((line for line in open("/proc/cpuinfo") if line.startswith("model name")), ""))
+        f.write(f"cpu: {cpu_model()}\n")
         f.write(f"options: {' '.join(options)}\nmodel: {model}\n")
 
     for r in range(rounds):
@@ -108,7 +110,7 @@ def main():
         runs = [json.loads(open(os.path.join(out, f"{v}-{r}.jsonl")).read().splitlines()[-1]) for r in range(rounds)]
         steal = [open(os.path.join(out, f"{v}-{r}.txt")).read().split("steal percent: ")[1].split()[0] for r in range(rounds)]
         stages = {s: round(statistics.median(x["stages"][s][0] for x in runs), 2) for s in runs[0].get("stages", {})}
-        print(json.dumps({"version": v, "rtfx": [x["rtfx"] for x in runs], "synthesis": [x["synthesis"] for x in runs],
+        print(json.dumps({"version": v, "cpu": [x.get("cpu") for x in runs], "rtfx": [x["rtfx"] for x in runs], "synthesis": [x["synthesis"] for x in runs],
                           "load": [x["load"] for x in runs], "audio": runs[0]["audio"], "steal_percent": steal, "stages": stages}))
 
 

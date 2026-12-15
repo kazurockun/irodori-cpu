@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+from host import cpu_model
+
 texts_path, command = sys.argv[1], sys.argv[sys.argv.index("--") + 1:]
 texts = [line.strip() for line in open(texts_path, encoding="utf-8") if line.strip()]
 start = time.time()
@@ -51,5 +53,5 @@ for n, text in enumerate(texts):
     print(json.dumps({"n": n, "seconds": round(seconds, 2), "took": round(took, 3), "rtfx": round(seconds / took, 2)}))
 worker.stdin.close()
 worker.wait()
-print(json.dumps({"sentences": len(texts), "audio": round(audio, 1), "synthesis": round(synthesis, 1), "rtfx": round(audio / synthesis, 3),
+print(json.dumps({"cpu": cpu_model(), "sentences": len(texts), "audio": round(audio, 1), "synthesis": round(synthesis, 1), "rtfx": round(audio / synthesis, 3),
                   "load": round(loaded, 1), **({"stages": stages} if stages else {})}))

@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from host import cpu_model
+
 
 def stat():
     # user nice system idle iowait irq softirq steal
@@ -15,6 +17,7 @@ def stat():
 
 
 out, command = sys.argv[1], sys.argv[sys.argv.index("--") + 1:]
+print(f"cpu: {cpu_model()}", flush=True)
 before, start = stat(), time.time()
 with open(out + ".jsonl", "w") as f, open(out + ".err", "w") as e:
     code = subprocess.run(command, stdout=f, stderr=e).returncode

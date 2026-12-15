@@ -21,6 +21,9 @@ public:
 
     /** The samples of latent[frames, 32], decoded at once: frames * hop of them. One call at a time, as it keeps buffers. */
     std::vector<float> decode(const std::vector<float> & latent, const Stage & stage = nullptr) const;
+    /** Decode [first, end) in latent frames, reading the surrounding frames from the same utterance. */
+    std::vector<float> decode_range(const std::vector<float> & latent, int64_t first, int64_t end) const;
+    void release_buffers();
 
     /** The latent frames on either side of a frame that its samples depend on. */
     int reach() const { return reach_; }
@@ -36,15 +39,20 @@ private:
         int64_t in, out, k;
     };
 
+    const float * parameter(const std::string & name);
+    void add_snake(const std::string & name);
     void add_conv(const std::string & name);
     const Conv & conv(const std::string & name) const;
     Snake snake(const std::string & name) const;
+    std::vector<float> decode_range(const std::vector<float> & latent, int64_t first, int64_t end, const Stage & stage) const;
 
     const Gguf & m_;
     const Kernels & k_;
     int latent_dim_, hop_, sample_rate_, reach_ = 0;
     std::vector<int64_t> rates_;
+    std::vector<int64_t> block_reach_;
     std::map<std::string, Conv> convs_;
+    std::map<std::string, std::vector<float>> parameters_;
     mutable std::unique_ptr<float[]> buffers_[2];  // decode's, [kept_] each
     mutable int64_t kept_ = 0;
 };
