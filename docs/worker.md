@@ -10,7 +10,7 @@
 {"type":"ready","protocol":4,"defaults":{"steps":8},"model":{"name":"Irodori-TTS-v5-Small-MF","sample_rate":48000,"voices":["me","none"],"low_memory":false,"precision":"int8","parallel":1,"options":[{"name":"steps","type":"int","default":4,"minimum":1,"maximum":2147483647},...]}}
 ```
 
-`defaults` はコマンドラインで指定したリクエストのオプション、`voices` は使える声の名前、`low_memory` は `--low-memory` を付けて起動したかどうか、`linger` は `--linger` の秒数、`precision` は `--precision` の値、`parallel` は `--parallel` の値です。`options` は、このモデルが受け付けるリクエストのオプションの名前、型(`string`、`int`、`float`、`bool`)、既定値、範囲(`minimum` か `exclusive_minimum` と `maximum`)、選択肢(`choices`)の一覧で、speech.cpp のモデル情報と同じ形です。モデルを読めなかったときやコマンドラインのオプションが受け付けられないときは、`ready` の代わりに `fatal` の行を書いて終わります。
+`defaults` はコマンドラインで指定したリクエストのオプション、`voices` は使える声の名前、`low_memory` は `--low-memory` を付けて起動したかどうか、`linger` は `--linger` の秒数、`idle_budget_mib` は `--idle-budget-mib` の値 (なければ0)、`precision` は `--precision` の値、`parallel` は `--parallel` の値です。`options` は、このモデルが受け付けるリクエストのオプションの名前、型(`string`、`int`、`float`、`bool`)、既定値、範囲(`minimum` か `exclusive_minimum` と `maximum`)、選択肢(`choices`)の一覧で、speech.cpp のモデル情報と同じ形です。モデルを読めなかったときやコマンドラインのオプションが受け付けられないときは、`ready` の代わりに `fatal` の行を書いて終わります。
 
 ```json
 {"type":"fatal","error":{"code":"unsupported","option":"voice_caption","message":"..."}}
@@ -26,7 +26,9 @@
 
 `text` は、ふつうは1回で合成します。長すぎて1回では合成できないときは、行ごとに段落として分け、さらに文に分けて、文ごとに同じ乱数の種で合成します。文と文のあいだには0.3秒、段落のあいだには0.7秒の無音を入れます。1文でも長すぎるときは、真ん中にいちばん近い読点で2つに分けます。読点がなければ空白で分けます。分けた音声は、間を空けずにつなぎます。`voice` が `none` だと分けた部分ごとに声が変わってしまうので、分ける必要がある文章は `invalid_argument` で断ります。`{"type":"cancel","id":"1"}` は、chunk を受け取っている途中のリクエストだけを取り消します(下の「前の音声の続きを話す」を参照)。それ以外の `cancel` は読み飛ばします。`{"type":"info","id":"2"}` には、`ready` と同じ `defaults` と `model` を入れた `end` の行で答えます。
 
-`{"type":"warm","id":"3","codec_decoder":"w384-48k"}` は、次の `synthesize` で使う段階を、テキストが届く前に用意します。`--low-memory` では長さの予測、DiT、指定した decoder(省略するとコマンドラインの既定)を作り、`--linger` の秒数だけ持ちます(`--linger` がないと断ります)。常駐では、まだ作っていない蒸留 decoder だけを作ります。用意できると `{"type":"end","id":"3","seconds":0.35}` で答えます。返答の文を作り始める前に送れば、最初の文から重みの並べ直しを待たずに済みます。`--parallel` が2以上のときは断ります。
+`{"type":"warm","id":"3","codec_decoder":"w384-48k"}` は、次の `synthesize` で使う段階を、テキストが届く前に用意します。`--low-memory` では長さの予測、DiT、指定した decoder(省略するとコマンドラインの既定)を作り、`--linger` の秒数だけ持ちます(`--linger` も `--idle-budget-mib` もないと断ります。予算だけのときは、予算の範囲まで作って持ち続けます)。常駐では、まだ作っていない蒸留 decoder だけを作ります。用意できると `{"type":"end","id":"3","seconds":0.35}` で答えます。返答の文を作り始める前に送れば、最初の文から重みの並べ直しを待たずに済みます。`--parallel` が2以上のときは断ります。
+
+`{"type":"status","id":"4"}` は、待機中のメモリー予算の状態を `end` の行で答えます。`budget_mib` は設定した予算、`base_mib` は待機時の基礎分、`cap_bytes` は持ち続ける量の上限、`retained_bytes` と項目別の `retained` は現在の会計、`rss_bytes` はプロセスの RSS、`burst` は `--linger` で段階全体を持っているかどうかです。`{"type":"set_budget","id":"5","mib":64}` は予算を変更します。下げる場合はその場で手放し (burst の最中はその終わり)、上げる場合は次の文まで何も作りません。`mib` が0だと通常の `--low-memory` に戻ります。`{"type":"release","id":"6","scope":"full"}` は持ち続けているものをすべて手放します (予算の設定は残ります)。`scope` が `budget` (省略時) なら予算の範囲まで戻します。どちらも burst を終わらせます。メモリーが圧迫されたときに外のスクリプトから送る使い方を想定しています。自動で圧迫を監視することはしません。`--parallel` が2以上のときは断ります。
 
 ## 前の音声の続きを話す
 

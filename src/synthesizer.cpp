@@ -689,8 +689,17 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             dit_retained_.emplace(dit_->linears());
             sampler_.reset();
             dit_.reset();
-            const int64_t reserved = modulation_bytes() + (speaker_kv_ ? speaker_kv_->bytes : 0) + condition_cache_bytes() +
-                                     last_decoder_bytes_;
+            // Reserve only what the final trim would actually keep ahead of the subset: at a small budget the
+            // decoder or the speaker keys do not fit at all, and reserving them would waste the whole cap.
+            int64_t reserved = 0;
+            const int64_t cap = budget_cap_bytes();
+            const auto reserve = [&](int64_t bytes) {
+                if (reserved + bytes <= cap) reserved += bytes;
+            };
+            reserve(modulation_bytes());
+            if (speaker_kv_) reserve(speaker_kv_->bytes);
+            reserve(condition_cache_bytes());
+            reserve(last_decoder_bytes_);
             trim_dit_subset(std::max<int64_t>(0, budget_cap_bytes() - reserved));
         } else {
             sampler_.reset();
