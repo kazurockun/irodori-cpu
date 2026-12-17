@@ -19,8 +19,11 @@ irodori-cpu compares its version with the latest tag, and a moved tag would inst
 - Read what changed: `git log --oneline v<previous>..main`.
 - A change to the computation (a kernel, a stage, the sampler) has passed the checks against the official dumps and
   `kernels-check` on the development machine (speed-up skill).
-- A number the README or docs give that the changes move has been measured again (speed-up skill) and replaced (docs
-  skill).
+- The numbers the README and docs give are of the code being released. The commit that moves one measures it again and
+  replaces it (speed-up and docs skills), so a release measures nothing and takes minutes: the tag, CI, the signature
+  and the checks of section 4. If a change left a number behind, measure it with `bench/readme-numbers.py` before
+  tagging, the precisions on two machines at once (2026-12-15: 8 vCPUs of C4D per region, so two c4d-highcpu-4 in one
+  region), and say in AGENTS.md which rows came from which machine.
 
 ## 2. The version
 
@@ -40,8 +43,18 @@ gh run watch "$(gh run list --branch vX.Y.Z --limit 1 --json databaseId --jq '.[
 gh release view vX.Y.Z
 ```
 
-CI attests that it built the archive from the tag and makes a draft release with `irodori-cpu-X.Y.Z-linux-x64.tar.gz`
-and `SHA256SUMS`. If the run fails, fix the cause on main and release the next patch version; do not move the tag.
+CI attests that it built the archives from the tag and makes a draft release with `irodori-cpu-X.Y.Z-linux-x64.tar.gz`,
+`irodori-cpu-X.Y.Z-linux-arm64.tar.gz` and `irodori-cpu-X.Y.Z-macos-arm64.tar.gz` (since 0.2.0; Linux x64's alone
+before) and one `SHA256SUMS` over them. If the run fails, fix the cause on main and release the next patch version; do
+not move the tag.
+
+Before asking, time the draft's binary, since CI's compiler is not the one the README's numbers were measured with:
+download its Linux x64 archive (`gh release download vX.Y.Z -p '*linux-x64.tar.gz'`), copy it to the development machine, and run its
+worker and the previous release's through `bench/worker-bench.py` on the 20 sentences, alternately, at int8 and f32
+(`--threads 2`, pinned to two cores with `taskset -c 0,1`; a few minutes). It must run as fast as the README says,
+within a few percent, and not slower than the previous release unless a change meant it. 0.1.6 passed every other
+check and ran at 0.6 of 0.1.5's speed, as GCC 11 compiled its int8 tile badly; the release cannot change once
+published, so 0.1.7 replaced it.
 
 Then ask the maintainer to sign and publish it on their Mac, from this repository's folder:
 
@@ -50,7 +63,7 @@ sh skills/release/scripts/sign.sh vX.Y.Z
 ```
 
 It shows the commits since the latest release and asks before signing; the signature takes Touch ID once. It
-publishes the release only if the attestation, the archive's SHA-256 and the signature all hold. The repository has
+publishes the release only if every archive's attestation and SHA-256 and the signature hold. The repository has
 immutable releases on (since 0.1.5): once published, a release's files and tag can no longer change, so everything is
 attached while it is a draft. Wait for it, then
 check that `gh release view vX.Y.Z` lists `SHA256SUMS.sig` and is no longer a draft.
@@ -87,6 +100,10 @@ bash install-check.sh ref.wav --expect X.Y.Z --from <previous> # an existing use
 Each run installs into an empty, temporary home folder and prints a line per check, the signature's included; its exit
 status is the number of checks that failed. Add `--fresh-models` once in a while to fetch the model as a new user does (1.65 GB). The first
 release has no previous one, so the `--from` run waits for the second.
+
+Since 0.2.0 the release has archives for Linux arm64 and macOS arm64 too: run the first line on a Mac with Apple
+silicon (this folder's Mac will do) and, when one is at hand, on a Linux arm64 machine. The `--from` run on them waits
+for the second release that has their archives.
 
 A cloud machine is stopped when the checks end, whatever they found.
 

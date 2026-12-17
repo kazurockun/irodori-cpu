@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gguf.h"
+#include "duration.h"
 #include "json.h"
 #include "synthesizer.h"
 
@@ -14,9 +15,9 @@ namespace irodori {
 using Values = std::map<std::string, JsonScalar>;
 
 /**
- * The options of speech.cpp's vocabulary that Irodori-TTS v5 takes, as `speech worker irodori-tts-v5` and
- * `irodori-tts-v5-mf` take them: the model's own (every model takes the length, the voice and the tail; v5-Small alone
- * the voice caption and the guidance), with their types and ranges.
+ * The options of speech.cpp's vocabulary that an Irodori-TTS v5 model takes, as `speech worker` takes them: every model
+ * takes the length, the voice and the tail; v5-Small alone the guidance; v5-Small and PDD the voice caption; a file with
+ * distilled decoders of the codec the choice of one; with their types and ranges.
  */
 class Options {
 public:
@@ -25,7 +26,7 @@ public:
     /**
      * Throws RequestError unless `name` is an option this model takes and `value` is of its type and in its range:
      * unsupported for an option the model does not take, invalid_argument for a value of another type or choice,
-     * out_of_range for a number outside its range.
+     * out_of_range for a number outside its range or a codec_decoder the file does not hold.
      */
     void check(const std::string & name, const JsonScalar & value) const;
 
@@ -44,6 +45,22 @@ public:
     /** A command-line flag's text as the value of the option `name`, by its type; a number is read whole. */
     JsonScalar parse(const std::string & name, const std::string & text) const;
 
+    /** An option the model takes; a field it lacks is empty. The default and the bounds are JSON values. */
+    struct Listed {
+        std::string name, type, default_value, minimum, maximum;
+        bool exclusive_minimum = false;
+        std::vector<std::string> choices;
+    };
+
+    /** The options this model takes, in speech.cpp's order, with the model's defaults and its ranges. */
+    std::vector<Listed> list() const;
+
+    /**
+     * list() as speech.cpp's model information gives it (src/api/info.cpp): a JSON array of each option's name, type
+     * (string, int, float or bool), default, minimum or exclusive_minimum, maximum and choices.
+     */
+    std::string json() const;
+
 private:
     enum class Type { String, Int, Float, Bool };
     struct Spec {
@@ -56,6 +73,9 @@ private:
 
     const Synthesizer & synth_;
     std::map<std::string, Spec> specs_;
+    std::vector<std::string> order_;
+    Values defaults_;
+    LengthLimits limits_;
 };
 
 /** `defaults` with the guidance's options among `values` set, unchecked. */

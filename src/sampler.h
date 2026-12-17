@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -13,8 +14,8 @@ namespace irodori {
 enum class GuidanceMode { Independent, Alternating };
 
 /**
- * What a request asks of an RF model's sampler, as the official sample_euler_rf_cfg() takes it. A MeanFlow model folded
- * the guidance into its training and takes none of it.
+ * What a request asks of an RF model's sampler, as the official sample_euler_rf_cfg() takes it. MeanFlow and PDD
+ * folded the guidance into their training.
  */
 struct Guidance {
     /**
@@ -38,17 +39,28 @@ struct Guidance {
     int speaker_kv_layers = 0;
 };
 
+/** Sampler defaults read from GGUF metadata alone, without loading DiT weights. */
+struct SamplerConfig {
+    Flow flow = Flow::Rf;
+    int default_steps = 0;
+    int pdd_intervals = 0;
+    Guidance guidance;
+};
+
+SamplerConfig read_sampler_config(const Gguf & model);
+
 /**
  * The official samplers. A MeanFlow model takes `steps` equal steps from time 1 to 0, each told its interval. An RF
  * model takes Euler steps from 0.999 to 0 on a schedule that Sway Sampling may bend and, while t is in the request's
- * guidance range, adds the guidance against branches of the batch without a condition.
+ * guidance range, adds the guidance against branches of the batch without a condition. PDD takes one Euler step per
+ * output head on its cosine grid, from 1 to 0.
  */
 class Sampler {
 public:
     Sampler(Dit & dit, const Gguf & model);
 
-    const Guidance & guidance() const { return guidance_; }
-    int default_steps() const { return default_steps_; }
+    const Guidance & guidance() const { return config_.guidance; }
+    int default_steps() const { return config_.default_steps; }
 
     struct Present {
         bool reference = true, caption = false, style = false, tags = false;
@@ -60,8 +72,9 @@ public:
      * refuses it. Returns the guidance as the runtime runs it, without a scale of a condition the request lacks.
      */
     Guidance check(const Guidance & g, int steps, Present present) const;
+    static Guidance check(const SamplerConfig & cfg, const Guidance & g, int steps, Present present);
 
-    /** The times the sampler visits, steps + 1 of them, computed in float32 as torch computes them. */
+    /** The times the sampler visits, steps + 1 of them, rounded to float32. */
     std::vector<float> schedule(int steps, float sway = 0) const;
 
     /**
@@ -81,17 +94,19 @@ public:
                                 const Guidance & g, bool tags, std::vector<float> * out = nullptr);
 
     /** The latent [frames, 32] reached from `noise` in `steps` steps. */
-    std::vector<float> sample(const Dit::Prepared & p, std::vector<float> noise, int64_t frames, int steps, const Guidance & g, bool tags);
+    std::vector<float> sample(const Dit::Prepared & p, std::vector<float> noise, int64_t frames, int steps, const Guidance & g, bool tags,
+                              const std::function<bool()> & cancelled = nullptr);
 
     /** Whether the tags need a branch of their own, the text without them: their scale is not the text's, or their range starts later. */
     static bool tags_guided(const Guidance & g);
 
 private:
     static float tag_coefficient(const Guidance & g, float t);
+    std::vector<float> velocity_at(const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, float first, float t, float t_next,
+                                   int step, const Guidance & g, bool tags, std::vector<float> * out);
 
     Dit & dit_;
-    int default_steps_;
-    Guidance guidance_;
+    SamplerConfig config_;
 };
 
 /** speech.cpp's draw of noise for a seed: mt19937_64, then Box-Muller in double precision. */

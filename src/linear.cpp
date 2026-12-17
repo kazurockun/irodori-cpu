@@ -22,29 +22,68 @@ std::vector<float> to_f32(const Tensor & t) {
 }
 
 void Linears::add(const std::string & weight, const std::string & bias) {
-    const Tensor & w = m_.tensor(weight);
-    if (w.ne.size() != 2) throw std::runtime_error(weight + " is not [in, out]");
-    Layer & l = layers_[weight];
+    add(m_.tensor(weight), bias.empty() ? nullptr : &m_.tensor(bias));
+}
+
+void Linears::add(const Tensor & w, const Tensor * bias) {
+    if (w.ne.size() != 2) throw std::runtime_error(w.name + " is not [in, out]");
+    Layer & l = packed_->layers[w.name];
     l.in = w.ne[0];
     l.out = w.ne[1];
-    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, weight), l.w);
-    l.bias = bias.empty() ? std::vector<float>((size_t) l.out, 0.0f) : to_f32(m_.tensor(bias));
-    if ((int64_t) l.bias.size() != l.out) throw std::runtime_error(bias + " does not fit " + weight);
+    l.bias = bias ? to_f32(*bias) : std::vector<float>((size_t) l.out, 0.0f);
+    if (bias && (int64_t) l.bias.size() != l.out) throw std::runtime_error(bias->name + " does not fit " + w.name);
+    const bool once = use_ == Use::Once;
+    const Format format = once && w.type == DType::Q8_0 ? Format::Q8_0 : format_for(once ? Precision::F32 : k_.precision, w.type, w.name);
+    k_.pack({w.type, w.data, l.in, l.out, 1}, format, l.w);
+    if (l.w.values != w.data) m_.release(w);
+}
+
+void Linears::add_norm(const std::string & name) {
+    const Tensor & t = m_.tensor(name);
+    const float * p = t.f32();
+    packed_->norms.emplace(name, std::vector<float>(p, p + t.elements()));
 }
 
 const Linears::Layer & Linears::get(const std::string & weight) const {
-    const auto it = layers_.find(weight);
-    if (it == layers_.end()) throw std::logic_error(weight + " was not loaded");
+    const auto it = packed_->layers.find(weight);
+    if (it == packed_->layers.end()) throw std::logic_error(weight + " was not loaded");
     return it->second;
 }
 
 std::vector<float> Linears::apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const {
+    std::vector<float> y;
+    apply_into(weight, x, rows, y);
+    return y;
+}
+
+void Linears::apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const {
     const Layer & l = get(weight);
     if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
-    std::vector<float> y((size_t) (rows * l.out));
+    y.resize((size_t) (rows * l.out));
     count_macs((double) rows * l.in * l.out);
     k_.conv1d(x.data(), rows, l.w, l.bias.data(), 1, y.data());
-    return y;
+}
+
+void Linears::apply_group(const std::vector<float> & x, int64_t rows,
+                          std::initializer_list<std::pair<std::string, std::vector<float> *>> targets,
+                          const RmsModulate * mod, std::vector<float> * work) const {
+    if (targets.size() == 0) return;
+    std::vector<LinearOut> outs;
+    outs.reserve(targets.size());
+    for (const auto & [weight, y] : targets) {
+        const Layer & l = get(weight);
+        if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
+        y->resize((size_t) (rows * l.out));
+        count_macs((double) rows * l.in * l.out);
+        outs.push_back({&l.w, l.bias.data(), y->data()});
+    }
+    float * work_ptr = nullptr;
+    // A layer that does not round its input takes the modulated rows from work, at any precision.
+    if (mod && work) {
+        work->resize(x.size());
+        work_ptr = work->data();
+    }
+    k_.linear_group(x.data(), rows, outs.data(), (int) outs.size(), mod, work_ptr);
 }
 
 }  // namespace irodori

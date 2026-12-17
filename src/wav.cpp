@@ -33,7 +33,10 @@ std::vector<float> Wav::mono() const {
 Wav read_wav(const std::string & path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
-    const std::string file((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return parse_wav(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), path);
+}
+
+Wav parse_wav(const std::string & file, const std::string & path) {
     const auto * bytes = reinterpret_cast<const uint8_t *>(file.data());
     if (file.size() < 12 || std::memcmp(bytes, "RIFF", 4) != 0 || std::memcmp(bytes + 8, "WAVE", 4) != 0) {
         throw std::runtime_error(path + " is not a WAVE file");
@@ -85,15 +88,12 @@ Wav read_wav(const std::string & path) {
     return wav;
 }
 
-void write_wav(const std::string & path, const std::vector<float> & samples, int sample_rate) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot write " + path);
-    const uint32_t bytes = (uint32_t) samples.size() * 2;
-    auto put32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
-    auto put16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
-    f.write("RIFF", 4);
-    put32(36 + bytes);
-    f.write("WAVEfmt ", 8);
+std::string wav_header(int sample_rate, uint32_t bytes) {
+    std::string out = "RIFF";
+    auto put16 = [&](uint16_t v) { out += (char) v; out += (char) (v >> 8); };
+    auto put32 = [&](uint32_t v) { put16((uint16_t) v); put16((uint16_t) (v >> 16)); };
+    put32(bytes == UINT32_MAX ? bytes : 36 + bytes);
+    out += "WAVEfmt ";
     put32(16);
     put16(1);
     put16(1);
@@ -101,11 +101,19 @@ void write_wav(const std::string & path, const std::vector<float> & samples, int
     put32((uint32_t) sample_rate * 2);
     put16(2);
     put16(16);
-    f.write("data", 4);
+    out += "data";
     put32(bytes);
+    return out;
+}
+
+void write_wav(const std::string & path, const std::vector<float> & samples, int sample_rate) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot write " + path);
+    f << wav_header(sample_rate, (uint32_t) samples.size() * 2);
     for (float s : samples) {
-        const int16_t v = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, s)) * 32767.0f);
-        f.write(reinterpret_cast<const char *>(&v), 2);
+        const uint16_t v = (uint16_t) pcm16(s);
+        f.put((char) v);
+        f.put((char) (v >> 8));
     }
 }
 

@@ -49,13 +49,17 @@ public:
     double f64(const std::string & key) const;
     const std::string & str(const std::string & key) const;
     std::vector<int64_t> ints(const std::string & key) const;
+    const std::vector<std::string> & strings(const std::string & key) const;
     bool boolean(const std::string & key) const;
 
     /**
-     * Lets the system drop the file's pages from memory, once the weights that were copied for the kernels no longer
-     * need them; a tensor read later is read from the file again.
+     * Lets the system drop the file's whole interior pages of `t` once the kernels have their own copy; boundary pages
+     * may be shared with neighbouring tensors and stay mapped.
      */
-    void release() const;
+    void release(const Tensor & t) const;
+
+    /** Starts reading `bytes` at `data`, inside the file, so that the faults on them do not wait one after another. */
+    void prefetch(const void * data, size_t bytes) const;
 
     /** Has a fault in the tensor read only its own pages from the file, for a tensor read a few rows at a time. */
     void read_rows_only(const Tensor & t) const;

@@ -1,61 +1,50 @@
-// The commands worker and say.
+// The commands worker, say and serve.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--threads N] [--precision f32|bf16|int8] [request options]
-//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--threads N] [--precision P] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--low-memory] [--threads N] [--precision P[,PART=P]...] [request options]
+//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--original-audio FILE --original-text TEXT] [--low-memory]
+//                   [--threads N] [--precision P] [request options]
+//   irodori-cpu options MODEL [--json]
 //
-// The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
-// `ready` line, then for each {"type":"synthesize","id","text","voice",...options} its `chunk` lines (base64 of 16-bit
-// little-endian mono samples at the model's rate) and one `end` or `error`. The options are speech.cpp's, by its names
+// The worker's protocol is in worker.cpp. The options are speech.cpp's, by its names
 // (src/options.cpp lists them); given as flags in kebab-case (--cfg-scale-text 4) they are the default of every
-// request. The voice files are those `speech voice` writes. --precision chooses what the matrix products multiply
-// (src/kernels.h); f32 by default. MODEL is a .gguf file or a model's name, fetched the first time (tools/models.h).
-// Messages about the run go to stderr.
+// request. The voice files are those `speech voice` writes. --precision chooses what the DiT's and the codec's matrix
+// products multiply, f32|bf16|int8, int8 by default, then each part set apart (src/kernels.h's Precisions). MODEL is a .gguf file or a model's name, fetched the first time (tools/models.h).
+// `options` lists the options a request and the command line take, as the worker's `info` gives them. Messages about
+// the run go to stderr.
 
 #include <algorithm>
-#include <cmath>
+#include <charconv>
+#include <cfloat>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <random>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "error.h"
 #include "models.h"
 #include "serve.h"
+#include "server.h"
+#include "speaking.h"
 #include "json.h"
 #include "options.h"
+#include "parallel.h"
 #include "synthesizer.h"
 #include "wav.h"
+#include "worker.h"
 
 namespace irodori {
 
 namespace {
 
-constexpr size_t kChunkSamples = 48000;
-
-std::vector<int16_t> pcm16(const std::vector<float> & samples) {
-    std::vector<int16_t> out(samples.size());
-    for (size_t i = 0; i < samples.size(); i++) out[i] = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, samples[i])) * 32767.0f);
-    return out;
-}
-
-/** The command line: the program's own flags, and the request options as text until the model says their types. */
-struct CommandLine {
-    std::string model, text, out, voice;
-    std::map<std::string, std::string> voices;
-    std::vector<std::pair<std::string, std::string>> flags;  // option name, its text ("" for a boolean alone)
-    int threads = 0;
-    Precision precision = Precision::F32;
-};
-
 CommandLine parse(int argc, char ** argv) {
-    if (argc < 3) throw std::runtime_error("usage: irodori-cpu worker|say MODEL [options]");
+    const bool server = std::string(argv[1]) == "serve";
+    if (argc < 3) throw std::runtime_error(server ? "usage: irodori-cpu serve MODEL [MODEL] [options]" : "usage: irodori-cpu worker|say|options MODEL [options]");
     CommandLine o;
     o.model = argv[2];
-    for (int i = 3; i < argc; i++) {
+    int i = 3;
+    if (server && i < argc && argv[i][0] != '-') o.second_model = argv[i++];
+    for (; i < argc; i++) {
         std::string a = argv[i], inline_value;
         bool has_inline = false;
         if (const size_t eq = a.find('='); a.rfind("--", 0) == 0 && eq != std::string::npos) {
@@ -68,21 +57,58 @@ CommandLine parse(int argc, char ** argv) {
             if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
             return argv[++i];
         };
-        if (a == "--add-voice") {
+        if (server && a == "--host") {
+            o.http.host = value();
+            if (o.http.host.empty()) throw std::runtime_error("--host needs an address");
+        } else if (server && a == "--port") {
+            const auto v = value();
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), o.http.port);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || o.http.port < 0 || o.http.port > 65535) {
+                throw std::runtime_error("--port takes an integer from 0 to 65535");
+            }
+        } else if (server && a == "--cors-origin") {
+            o.http.origins.push_back(value());
+            if (o.http.origins.back().empty()) throw std::runtime_error("--cors-origin needs an origin");
+        } else if (server && a == "--api-key-file") {
+            o.key_file = value();
+            if (o.key_file.empty()) throw std::runtime_error("--api-key-file needs a file");
+        } else if (server && a == "--api-key") {
+            throw std::runtime_error("use --api-key-file or IRODORI_CPU_API_KEY");
+        } else if (server && a == "--voices-dir") {
+            o.voices_dir = value();
+            if (o.voices_dir.empty()) throw std::runtime_error("--voices-dir needs a directory");
+        } else if (server && a == "--model-alias") {
+            const auto v = value();
+            const size_t eq = v.find('=');
+            if (eq == v.npos || !eq || eq + 1 == v.size()) throw std::runtime_error("--model-alias takes NAME=MODEL");
+            if (!o.aliases.emplace(v.substr(0, eq), v.substr(eq + 1)).second) throw std::runtime_error("duplicate model alias");
+        } else if (a == "--add-voice") {
             const std::string v = value();
             const size_t eq = v.find('=');
             if (eq == std::string::npos || eq == 0) throw std::runtime_error("--add-voice takes NAME=FILE");
             o.voices[v.substr(0, eq)] = v.substr(eq + 1);
+        } else if (a == "--low-memory") {
+            if (has_inline) throw std::runtime_error("--low-memory takes no value");
+            o.low_memory = true;
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
+        } else if (a == "--parallel" && std::string(argv[1]) != "say") {
+            const std::string v = value();
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), o.parallel);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || o.parallel < 1 || o.parallel > 256) {
+                throw std::runtime_error("--parallel takes an integer from 1 to 256");
+            }
         } else if (a == "--precision") {
-            o.precision = parse_precision(value());
-        } else if (a == "--text") {
+            o.precision = parse_precisions(value());
+        } else if (!server && a == "--text") {
             o.text = value();
-        } else if (a == "-o") {
+        } else if (!server && a == "-o") {
             o.out = value();
         } else if (a == "--voice" && std::string(argv[1]) == "say") {
             o.voice = value();
+        } else if (a == "--original-audio" && std::string(argv[1]) == "say") {
+            o.original_audio = value();
+            if (o.original_audio.empty()) throw std::runtime_error("--original-audio needs a WAVE file");
         } else if (a.rfind("--", 0) == 0) {
             std::string name = a.substr(2);
             std::replace(name.begin(), name.end(), '-', '_');
@@ -96,11 +122,14 @@ CommandLine parse(int argc, char ** argv) {
     return o;
 }
 
-/** The flags as option values, each checked against the model, so that a wrong one stops the program before it serves. */
-Values flag_values(const CommandLine & o, const Options & options) {
+}  // namespace
+
+Values flag_values(const CommandLine & o, const Options & options, bool defaults) {
     Values values;
     for (const auto & [name, text] : o.flags) {
         if (!options.known(name)) throw std::runtime_error("no option --" + name);
+        // A request's original_text goes with the speech it continues, which only that request gives.
+        if (defaults && name == "original_text") throw std::runtime_error("--original-text is the words of one request's speech; give it in the request");
         const JsonScalar v = text.empty() && options.boolean(name) ? JsonScalar(true) : options.parse(name, text);
         options.check(name, v);
         values[name] = v;
@@ -108,103 +137,87 @@ Values flag_values(const CommandLine & o, const Options & options) {
     return values;
 }
 
-/** ,"stages":{"text":[seconds, multiply-adds],...}, for bench/'s shares of the peak. */
-std::string stages_json(const StageCounts & s) {
-    std::string out = ",\"stages\":{";
-    for (int i = 0; i < kStages; i++) {
-        char item[96];
-        std::snprintf(item, sizeof item, "%s\"%s\":[%.4f,%.0f]", i ? "," : "", kStageNames[i], s.seconds[i], s.macs[i]);
-        out += item;
+namespace {
+
+/** The command line's options after the requests', with the precision's parts. */
+std::string command_line_json() {
+    const Precisions run = CommandLine{}.precision;
+    const std::string all = "[\"f32\",\"bf16\",\"int8\"]";
+    const auto part = [&](const char * name, Precision p, const std::string & choices) {
+        return std::string("{\"name\":\"") + name + "\",\"default\":\"" + precision_name(p) + "\",\"choices\":" + choices + "}";
+    };
+    return "[{\"name\":\"threads\",\"type\":\"int\",\"default\":" + std::to_string(threads()) + ",\"minimum\":1}," +
+           "{\"name\":\"precision\",\"type\":\"string\",\"default\":" + json_string(precisions_name(run)) + ",\"choices\":" + all +
+           ",\"parts\":[" + part("dit", run.dit, all) + "," + part("codec", run.codec, all) + "," +
+           part("attention", run.attention, "[\"f32\",\"bf16\"]") + "]}," +
+           "{\"name\":\"low_memory\",\"type\":\"bool\",\"default\":false},{\"name\":\"add_voice\",\"type\":\"string\"}]";
+}
+
+int options_command(const CommandLine & o, const Options & options, const std::string & name) {
+    bool as_json = false;
+    for (const auto & [name, value] : o.flags) {
+        if (name != "json" || !value.empty()) throw std::runtime_error("options takes MODEL and --json alone, not --" + name);
+        as_json = true;
     }
-    return out + "}";
-}
-
-void say(const std::string & line) {
-    std::fwrite(line.data(), 1, line.size(), stdout);
-    std::fputc('\n', stdout);
-    std::fflush(stdout);
-}
-
-std::string error_line(const std::string & id, const std::string & code, const std::string & option, const std::string & message) {
-    return "{\"type\":\"error\"" + (id.empty() ? std::string() : ",\"id\":" + json_string(id)) + ",\"error\":{\"code\":\"" + code +
-           "\",\"option\":" + (option.empty() ? std::string("null") : json_string(option)) + ",\"message\":" + json_string(message) + "}}";
-}
-
-int worker(const CommandLine & o, Synthesizer & synth, const Options & options, const Gguf & model) {
-    const Values defaults = flag_values(o, options);
-    std::map<std::string, Voice> voices;
-    voices["none"] = Voice{};
-    for (const auto & [name, path] : o.voices) voices[name] = synth.load_voice(path);
-    std::string names;
-    for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
-    say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
-        ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "]}}");
-    std::random_device device;
-    for (std::string line; std::getline(std::cin, line);) {
-        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
-        std::string id;
-        try {
-            const auto request = parse_flat_object(line);
-            const auto member = [&](const char * key) -> const JsonScalar * {
-                const auto it = request.find(key);
-                return it == request.end() || std::holds_alternative<std::nullptr_t>(it->second) ? nullptr : &it->second;
-            };
-            const JsonScalar * id_value = member("id");
-            if (!id_value || !std::holds_alternative<std::string>(*id_value)) throw RequestError("invalid_argument", "a request needs a string id", "id");
-            id = std::get<std::string>(*id_value);
-            const JsonScalar * type = member("type");
-            if (!type || !std::holds_alternative<std::string>(*type)) throw RequestError("invalid_argument", "a request needs a type", "type");
-            const std::string kind = std::get<std::string>(*type);
-            if (kind == "cancel") continue;
-            if (kind != "synthesize") {
-                throw RequestError("unsupported",
-                                   kind == "chunk" ? "irodori-cpu does not continue preceding speech" : "this worker answers synthesize alone", "type");
-            }
-            const JsonScalar * text = member("text");
-            if (!text || !std::holds_alternative<std::string>(*text)) throw RequestError("invalid_argument", "a synthesis needs a text", "text");
-            Values values = defaults;
-            for (const auto & [key, value] : request) {
-                if (key != "type" && key != "id" && key != "text") values[key] = value;
-            }
-            const auto voice = values.find("voice");
-            if (voice == values.end() || !std::holds_alternative<std::string>(voice->second)) {
-                throw RequestError("invalid_argument", "a synthesis needs a voice: none or one added", "voice");
-            }
-            const auto found = voices.find(std::get<std::string>(voice->second));
-            if (found == voices.end()) throw RequestError("invalid_argument", "no voice named " + std::get<std::string>(voice->second) + " was added", "voice");
-            const uint64_t drawn = ((uint64_t) device() << 32 | device()) & ((1ull << 53) - 1);
-            const Request r = options.request(std::get<std::string>(*text), values, drawn);
-            const Synthesizer::Result result = synth.synthesize(r, found->second);
-            const std::vector<int16_t> pcm = pcm16(result.samples);
-            for (size_t at = 0, seq = 0; at < pcm.size(); at += kChunkSamples, seq++) {
-                const size_t n = std::min(kChunkSamples, pcm.size() - at);
-                say("{\"type\":\"chunk\",\"id\":" + json_string(id) + ",\"seq\":" + std::to_string(seq) + ",\"pcm\":\"" +
-                    base64(reinterpret_cast<const uint8_t *>(pcm.data() + at), n * 2) + "\"}");
-            }
-            char times[160];
-            std::snprintf(times, sizeof times, ",\"frames\":%d,\"text_seconds\":%.3f,\"sampling_seconds\":%.3f,\"codec_seconds\":%.3f", result.frames,
-                          result.text_seconds, result.sampling_seconds, result.codec_seconds);
-            say("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(pcm.size()) +
-                ",\"stop\":\"complete\"" + times + stages_json(result.stages) + "}");
-        } catch (const RequestError & e) {
-            say(error_line(id, e.code, e.option, e.what()));
-        } catch (const std::exception & e) {
-            say(error_line(id, "internal", "", e.what()));
+    if (as_json) {
+        std::printf("{\"model\":%s,\"options\":%s,\"command_line\":%s}\n", json_string(name).c_str(), options.json().c_str(),
+                    command_line_json().c_str());
+        return 0;
+    }
+    std::printf("%s takes these options in a request, and in worker and say as --name, with - for _:\n", name.c_str());
+    for (const Options::Listed & l : options.list()) {
+        std::string range;
+        if (!l.choices.empty()) {
+            for (size_t i = 0; i < l.choices.size(); i++) range += (i ? ", " : "") + l.choices[i];
+        } else {
+            // The table bounds a positive float by FLT_MIN and an unbounded one by FLT_MAX, which read better as words.
+            const auto is = [](const std::string & bound, float v) { return !bound.empty() && (float) std::strtod(bound.c_str(), nullptr) == v; };
+            const std::string least = is(l.minimum, FLT_MIN) ? "" : is(l.minimum, -FLT_MAX) ? "" : l.minimum;
+            const std::string most = is(l.maximum, FLT_MAX) ? "" : l.maximum;
+            const bool above = l.exclusive_minimum || is(l.minimum, FLT_MIN);
+            if (!least.empty() && !most.empty()) range = least + " to " + most;
+            else if (!most.empty()) range = "up to " + most;
+            else if (above) range = "above " + (least.empty() ? std::string("0") : least);
+            else if (!least.empty()) range = least + " or more";
         }
+        std::printf("  %-26s %-6s %-14s %s\n", l.name.c_str(), l.type.c_str(), l.default_value.c_str(), range.c_str());
     }
+    const Precisions run = CommandLine{}.precision;
+    std::printf("and these on the command line:\n"
+                "  --threads N                %d (%s)\n"
+                "  --precision P[,PART=P]...  %s; P is f32, bf16 or int8, a PART dit, codec or attention (f32 or bf16)\n"
+                "  --low-memory               builds each stage when it runs and frees it after\n"
+                "  --add-voice NAME=FILE      a voice file the worker and serve take by NAME\n",
+                threads(), threads_reason().c_str(), precisions_name(run).c_str());
     return 0;
 }
 
 int say_command(const CommandLine & o, Synthesizer & synth, const Options & options) {
     if (o.text.empty() || o.out.empty()) throw std::runtime_error("say needs --text and -o");
-    const Voice voice = o.voice.empty() || o.voice == "none" ? Voice{} : synth.load_voice(o.voice);
-    const Request r = options.request(o.text, flag_values(o, options), 0);
-    const Synthesizer::Result result = synth.synthesize(r, voice);
-    write_wav(o.out, result.samples, synth.sample_rate());
-    const double seconds = (double) result.samples.size() / synth.sample_rate();
+    const bool none = o.voice.empty() || o.voice == "none";
+    const Voice voice = none ? Voice{} : synth.load_voice(o.voice);
+    synth.release_speaker_encoder();
+    Request r = options.request(o.text, flag_values(o, options, false), 0);
+    if (!o.original_audio.empty()) {
+        const Wav wav = read_wav(o.original_audio);
+        auto preceding = std::make_shared<Preceding>();
+        preceding->samples = wav.mono();
+        preceding->sample_rate = wav.sample_rate;
+        r.preceding = std::move(preceding);
+    }
+    std::vector<float> samples;
+    const Spoken spoken = speak_text(synth, r, o.text, voice, none, Split::Refused,
+                                     [&](const float * s, int64_t n) { samples.insert(samples.end(), s, s + n); });
+    const Synthesizer::Result & result = spoken.totals;
+    write_wav(o.out, samples, synth.sample_rate());
+    const double seconds = (double) samples.size() / synth.sample_rate();
     const double total = result.text_seconds + result.sampling_seconds + result.codec_seconds;
-    std::fprintf(stderr, "%.2f s of speech, %d frames, %lld tokens: text %.3f s, sampling %.3f s, codec %.3f s, RTFx %.2f\n", seconds, result.frames,
-                 (long long) result.tokens, result.text_seconds, result.sampling_seconds, result.codec_seconds, seconds / total);
+    // The text's seconds are all before the sampling, of which a continuation's audio takes its own.
+    const double history = result.stages.seconds[(int) Stage::History];
+    char encoded[48] = "";
+    if (r.preceding) std::snprintf(encoded, sizeof encoded, ", history %.3f s", history);
+    std::fprintf(stderr, "%.2f s of speech, %d frames, %lld tokens: text %.3f s%s, sampling %.3f s, codec %.3f s, RTFx %.2f\n", seconds, result.frames,
+                 (long long) result.tokens, result.text_seconds - history, encoded, result.sampling_seconds, result.codec_seconds, seconds / total);
     return 0;
 }
 
@@ -213,19 +226,32 @@ int say_command(const CommandLine & o, Synthesizer & synth, const Options & opti
 int serve(int argc, char ** argv) {
     const std::string command = argv[1];
     try {
-        const CommandLine o = parse(argc, argv);
+        CommandLine o = parse(argc, argv);
+        // Before the threads start, so that they share one arena that gives its freed memory back.
+        if (o.low_memory) configure_low_memory_allocator();
         if (o.threads > 0) set_threads(o.threads);
         const char * why = nullptr;
         const Kernels kernels = select_kernels(o.precision, &why);
-        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads\n", kernels.name, why, precision_name(kernels.precision), threads());
+        const std::string lanes =
+            o.parallel > 1 ? ", " + std::to_string(o.parallel) + " syntheses at once on " + std::to_string(lane_threads(o.parallel)) + " threads each" : "";
+        if (command != "options") {
+            std::fprintf(stderr, "kernels: %s (%s), %s, %d threads (%s)%s%s\n", kernels.name, why, precisions_name(o.precision).c_str(), threads(),
+                         threads_reason().c_str(), lanes.c_str(), o.low_memory ? ", low-memory" : "");
+        }
+        if (command == "serve") return run_server(o, kernels);
         const Gguf model(model_file(o.model));
-        Synthesizer synth(model, kernels);
+        if (command == "options") {
+            // A low-memory synthesizer packs nothing; the options need only the file's keys.
+            const Synthesizer synth(model, kernels, o.precision, true);
+            return options_command(o, Options(model, synth), info_name(model, synth));
+        }
+        Synthesizer synth(model, kernels, o.precision, o.low_memory);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {
         const RequestError * request = dynamic_cast<const RequestError *>(&e);
         if (command == "worker") {
-            say("{\"type\":\"fatal\",\"error\":{\"code\":\"" + (request ? request->code : std::string("model_file")) + "\",\"option\":" +
+            write_line("{\"type\":\"fatal\",\"error\":{\"code\":\"" + (request ? request->code : std::string("model_file")) + "\",\"option\":" +
                 (request ? json_string(request->option) : std::string("null")) + ",\"message\":" + json_string(e.what()) + "}}");
         } else {
             std::fprintf(stderr, "error: %s\n", e.what());

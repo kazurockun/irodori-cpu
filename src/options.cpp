@@ -22,10 +22,34 @@ std::string number(double v) {
     return s;
 }
 
+/** The shortest decimal that reads back as `v`, as speech.cpp's json_number writes it. */
+std::string shortest(double v) {
+    char s[32];
+    if (v == std::floor(v) && std::fabs(v) < 1e15) {
+        std::snprintf(s, sizeof s, "%.0f", v);
+        return s;
+    }
+    for (int digits = 1; digits <= 17; digits++) {
+        std::snprintf(s, sizeof s, "%.*g", digits, v);
+        if (std::strtod(s, nullptr) == v) break;
+    }
+    return s;
+}
+
+/** A float32 as the double of its shortest decimal, so that 0.05f lists as 0.05. */
+double decimal(float v) {
+    char s[32];
+    for (int digits = 1; digits <= 9; digits++) {
+        std::snprintf(s, sizeof s, "%.*g", digits, (double) v);
+        if (std::strtof(s, nullptr) == v) break;
+    }
+    return std::strtod(s, nullptr);
+}
+
 }  // namespace
 
 Options::Options(const Gguf & m, const Synthesizer & synth) : synth_(synth) {
-    const bool rf = !synth.meanflow(), caption = synth.has_caption(), style = synth.has_style(), tags = synth.has_tags();
+    const bool rf = synth.guided(), caption = synth.has_caption(), style = synth.has_style(), tags = synth.has_tags();
     const double inf = INFINITY;
     const int longest = (int) std::floor(m.f64("irodori-tts.length.max_seconds") * (double) m.u64("speech.sample_rate") /
                                          (double) m.u64("irodori-tts.codec.hop_length"));
@@ -40,7 +64,7 @@ Options::Options(const Gguf & m, const Synthesizer & synth) : synth_(synth) {
         {"voice", true, {Type::String, -inf, inf, false, {}}},
         {"language", true, {Type::String, -inf, inf, false, {"auto", "ja"}}},
         {"seed", true, {Type::Int, 0, kMaxSeed, false, {}}},
-        {"steps", true, {Type::Int, 1, (double) INT_MAX, false, {}}},
+        {"steps", !synth.fixed_steps(), {Type::Int, 1, (double) INT_MAX, false, {}}},
         {"speed", true, {Type::Float, -inf, inf, false, {}}},
         {"seconds", true, {Type::Float, -inf, inf, false, {}}},
         {"duration_scale", true, {Type::Float, 0, inf, true, {}}},
@@ -69,14 +93,84 @@ Options::Options(const Gguf & m, const Synthesizer & synth) : synth_(synth) {
         {"cfg_min_t_voice_caption", rf && caption, {Type::Float, 0, 1, false, {}}},
         {"cfg_scale_tag", rf && tags, {Type::Float, 0, FLT_MAX, false, {}}},
         {"cfg_min_t_tag", rf && tags, {Type::Float, 0, 1, false, {}}},
-        // A continuation of preceding speech, which irodori-cpu does not run.
-        {"original_text", false, {Type::String, -inf, inf, false, {}}},
+        // The words of the speech a continuation follows, which comes as the worker's chunks, serve's original_audio
+        // or say's --original-audio.
+        {"original_text", synth.continues(), {Type::String, -inf, inf, false, {}}},
+        {"codec_decoder", synth.decoders().size() > 1, {Type::String, -inf, inf, false, synth.decoders()}},
     };
     for (const Row & r : rows) {
         Spec s = r.spec;
         s.taken = r.taken;
         specs_[r.name] = s;
+        order_.push_back(r.name);
     }
+    limits_ = read_length_limits(m);
+    const TailCut & tail = synth.default_tail();
+    defaults_ = {{"steps", (double) synth.default_steps()}, {"keep_tail", tail.keep}, {"tail_window_size", (double) tail.window},
+                 {"tail_std_threshold", decimal(tail.std_threshold)}, {"tail_mean_threshold", decimal(tail.mean_threshold)},
+                 {"language", std::string("auto")}, {"codec_decoder", synth.decoders().front()}};
+    if (rf) {
+        const Guidance & g = synth.default_guidance();
+        defaults_.insert({{"cfg_scale_text", decimal(g.text)}, {"cfg_scale_speaker", decimal(g.speaker)},
+                          {"cfg_guidance_mode", std::string(g.mode == GuidanceMode::Alternating ? "alternating" : "independent")},
+                          {"cfg_min_t", g.min_t}, {"cfg_max_t", g.max_t}, {"speaker_uncond_mode", std::string(g.speaker_noise ? "noise" : "mask")},
+                          {"sway_coeff", decimal(g.sway)}, {"speaker_kv_scale", decimal(g.speaker_kv_scale)},
+                          {"speaker_kv_min_t", decimal(g.speaker_kv_min_t)}, {"speaker_kv_max_layers", (double) g.speaker_kv_layers},
+                          {"cfg_scale_instructions", decimal(g.style)}, {"cfg_min_t_instructions", g.style_min_t},
+                          {"cfg_scale_voice_caption", decimal(g.caption)}, {"cfg_min_t_voice_caption", g.caption_min_t},
+                          {"cfg_scale_tag", decimal(g.tag)}, {"cfg_min_t_tag", g.tag_min_t}});
+        if (g.truncation) defaults_["truncation_factor"] = decimal(*g.truncation);
+        if (g.rescale_k) defaults_["rescale_k"] = *g.rescale_k;
+        if (g.rescale_sigma) defaults_["rescale_sigma"] = *g.rescale_sigma;
+    }
+}
+
+std::vector<Options::Listed> Options::list() const {
+    const char * types[] = {"string", "int", "float", "bool"};
+    std::vector<Listed> out;
+    for (const std::string & name : order_) {
+        const Spec & s = specs_.at(name);
+        if (!s.taken) continue;
+        Listed l;
+        l.name = name;
+        l.type = types[(int) s.type];
+        if (const auto d = defaults_.find(name); d != defaults_.end()) {
+            const JsonScalar & v = d->second;
+            l.default_value = std::holds_alternative<double>(v) ? shortest(std::get<double>(v))
+                              : std::holds_alternative<bool>(v) ? (std::get<bool>(v) ? "true" : "false")
+                                                                : json_string(std::get<std::string>(v));
+        }
+        const auto bound = [&](double v) { return s.type == Type::Int ? std::to_string((int64_t) v) : shortest(v); };
+        // The speed and the length are checked against the file's limits where the length is predicted (duration.cpp).
+        const double least = name == "speed" ? limits_.min_speed : name == "seconds" ? limits_.min_seconds : s.minimum;
+        const double most = name == "speed" ? limits_.max_speed : name == "seconds" ? limits_.max_seconds : s.maximum;
+        if (s.type == Type::Int || s.type == Type::Float) {
+            if (std::isfinite(least)) l.minimum = bound(least);
+            if (std::isfinite(most)) l.maximum = bound(most);
+            l.exclusive_minimum = s.exclusive_minimum;
+        }
+        l.choices = s.choices;
+        out.push_back(std::move(l));
+    }
+    return out;
+}
+
+std::string Options::json() const {
+    std::string out = "[";
+    for (const Listed & l : list()) {
+        if (out.size() > 1) out += ",";
+        out += "{\"name\":" + json_string(l.name) + ",\"type\":\"" + l.type + "\"";
+        if (!l.default_value.empty()) out += ",\"default\":" + l.default_value;
+        if (!l.minimum.empty()) out += std::string(l.exclusive_minimum ? ",\"exclusive_minimum\":" : ",\"minimum\":") + l.minimum;
+        if (!l.maximum.empty()) out += ",\"maximum\":" + l.maximum;
+        if (!l.choices.empty()) {
+            out += ",\"choices\":[";
+            for (size_t i = 0; i < l.choices.size(); i++) out += (i ? "," : "") + json_string(l.choices[i]);
+            out += "]";
+        }
+        out += "}";
+    }
+    return out + "]";
 }
 
 bool Options::known(const std::string & name) const { return specs_.count(name) > 0; }
@@ -86,10 +180,13 @@ bool Options::boolean(const std::string & name) const { return known(name) && sp
 void Options::check(const std::string & name, const JsonScalar & value) const {
     const auto it = specs_.find(name);
     if (it == specs_.end() || !it->second.taken) {
-        const std::string why = name == "original_text"     ? "; irodori-cpu does not continue preceding speech"
+        const std::string why = name == "original_text"     ? "; it continues no speech"
+                                : name == "codec_decoder"   ? "; its file holds the codec's own decoder alone"
                                 : name == "voice_caption"   ? "; this model was not trained with voice captions, so choose the voice with a reference"
                                 : it == specs_.end()        ? ""
-                                : !synth_.meanflow()        ? ""
+                                : synth_.guided()           ? ""
+                                : name == "steps"           ? "; a PDD model takes one step per output head"
+                                : synth_.fixed_steps()      ? "; a PDD model folded the guidance into its training"
                                                             : "; a MeanFlow model folded the guidance into its training";
         throw RequestError("unsupported", "this model does not take " + name + why, name);
     }
@@ -104,7 +201,9 @@ void Options::check(const std::string & name, const JsonScalar & value) const {
         if (!s.choices.empty() && std::find(s.choices.begin(), s.choices.end(), v) == s.choices.end()) {
             std::string list;
             for (const std::string & c : s.choices) list += (list.empty() ? "" : ", ") + c;
-            throw RequestError("invalid_argument", name + " is " + v + "; it takes " + list, name);
+            // speech.cpp refuses any value outside an option's choices as out_of_range; the options with choices that were
+            // here before codec_decoder answer invalid_argument, which the programs that read their errors know.
+            throw RequestError(name == "codec_decoder" ? "out_of_range" : "invalid_argument", name + " is " + v + "; it takes " + list, name);
         }
         return;
     }
@@ -134,13 +233,15 @@ Request Options::request(const std::string & text, const Values & values, uint64
     if (has("speed")) r.length.speed = num("speed");
     if (has("instructions")) r.style = str("instructions");
     if (has("voice_caption")) r.caption = str("voice_caption");
+    if (has("original_text")) r.original_text = str("original_text");
+    if (has("codec_decoder")) r.decoder = str("codec_decoder");
     TailCut tail = synth_.default_tail();
     if (has("keep_tail")) tail.keep = std::get<bool>(values.at("keep_tail"));
     if (has("tail_window_size")) tail.window = (int) num("tail_window_size");
     if (has("tail_std_threshold")) tail.std_threshold = (float) num("tail_std_threshold");
     if (has("tail_mean_threshold")) tail.mean_threshold = (float) num("tail_mean_threshold");
     r.tail = tail;
-    if (!synth_.meanflow()) r.guidance = guidance_of(synth_.default_guidance(), values);
+    if (synth_.guided()) r.guidance = guidance_of(synth_.default_guidance(), values);
     return r;
 }
 

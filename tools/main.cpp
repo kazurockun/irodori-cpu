@@ -1,4 +1,4 @@
-// irodori-cpu: Irodori-TTS v5-Small and v5-Small-MF on the CPU.
+// irodori-cpu: Irodori-TTS v5-Small and its distillations on the CPU.
 
 #include <cstdio>
 #include <exception>
@@ -15,19 +15,22 @@ namespace {
 const char * kUsage =
     "usage: irodori-cpu COMMAND ...\n"
     "  worker MODEL [options]           answers JSON Lines on stdin as speech.cpp's speech worker does\n"
+    "  serve MODEL [MODEL] [options]    serves OpenAI's speech API over HTTP on 127.0.0.1:8080\n"
     "  say MODEL --text TEXT -o OUT.wav speaks a text into a WAVE file\n"
+    "  options MODEL [--json]           lists the options a request and the command line take\n"
     "  pull NAME[:TYPE]...              fetches models and prints their paths\n"
     "  voice [--lufs X | --keep-loudness] [--model MODEL] REF.wav... OUT.voice.gguf\n"
     "                                   makes a voice file from recordings\n"
     "  update [--check]                 installs the latest release\n"
     "  --version\n"
-    "MODEL is a .gguf file or one of irodori-tts-v5-mf and irodori-tts-v5, with :q8_0 (the default) or :f16.\n";
+    "MODEL is a .gguf file or one of irodori-tts-v5-mf, irodori-tts-v5, irodori-tts-v5-pdd4 and irodori-tts-v5-pdd2,\n"
+    "with :q8_0 (the default) or :f16.\n";
 
 }  // namespace
 
 int main(int argc, char ** argv) {
     const std::string command = argc > 1 ? argv[1] : "";
-    if (command == "worker" || command == "say") return irodori::serve(argc, argv);
+    if (command == "worker" || command == "say" || command == "serve" || command == "options") return irodori::serve(argc, argv);
     try {
         if (command == "--version" || command == "version") {
             std::printf("irodori-cpu %s\n", IRODORI_CPU_VERSION);

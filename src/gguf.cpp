@@ -12,6 +12,11 @@ namespace irodori {
 
 namespace {
 
+uintptr_t page_size() {
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    return page;
+}
+
 enum : uint32_t {
     kU8 = 0, kI8, kU16, kI16, kU32, kI32, kF32, kBool, kString, kArray, kU64, kI64, kF64,
 };
@@ -193,16 +198,31 @@ Gguf::~Gguf() {
     if (map_) munmap(map_, size_);
 }
 
-void Gguf::release() const {
-    // The pages of a private read-only file mapping are dropped and read from the file again on the next access.
-    if (map_ && madvise(map_, size_, MADV_DONTNEED) != 0) throw std::runtime_error("cannot release the pages of " + path_);
+void Gguf::release(const Tensor & t) const {
+    // The pages of a private read-only file mapping are dropped and read from the file again on the next access. Kept,
+    // they raised the worker's peak resident memory to 4.33 GiB with a model file of 1.92 GB (development machine,
+    // 2026-12-10), against Muse's 5.5 GiB in all. Dropping each tensor once packed avoids holding both a component's
+    // file pages and its packed copy at once; only whole interior pages are dropped so adjacent tensors stay mapped.
+    const uintptr_t page = page_size();
+    const uintptr_t begin = ((uintptr_t) t.data + page - 1) & ~(page - 1);
+    const uintptr_t end = ((uintptr_t) t.data + t.bytes) & ~(page - 1);
+    if (end > begin && madvise((void *) begin, end - begin, MADV_DONTNEED) != 0) {
+        throw std::runtime_error("cannot release the pages of " + t.name);
+    }
+}
+
+void Gguf::prefetch(const void * data, size_t bytes) const {
+    const uintptr_t page = page_size();
+    const uintptr_t begin = (uintptr_t) data & ~(page - 1);
+    const uintptr_t end = ((uintptr_t) data + bytes + page - 1) & ~(page - 1);
+    if (madvise((void *) begin, end - begin, MADV_WILLNEED) != 0) throw std::runtime_error("cannot read ahead in " + path_);
 }
 
 void Gguf::read_rows_only(const Tensor & t) const {
     // A fault otherwise reads around its page: on Muse's btrfs, whose readahead is 4 MiB, a request's text stage read
     // 115 MB for the embedding rows of one sentence, 816 bytes each, and took 2.17 s at the disk's 55 MB/s
     // (2026-12-14).
-    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t page = page_size();
     const uintptr_t begin = (uintptr_t) t.data & ~(page - 1);
     const uintptr_t end = ((uintptr_t) t.data + t.bytes + page - 1) & ~(page - 1);
     if (madvise((void *) begin, end - begin, MADV_RANDOM) != 0) throw std::runtime_error("cannot advise the pages of " + t.name);
@@ -243,6 +263,12 @@ std::vector<int64_t> Gguf::ints(const std::string & key) const {
     const Value & v = value(key);
     if (const auto * a = std::get_if<std::vector<int64_t>>(&v)) return *a;
     throw std::runtime_error(key + " is not an array of integers");
+}
+
+const std::vector<std::string> & Gguf::strings(const std::string & key) const {
+    const Value & v = value(key);
+    if (const auto * a = std::get_if<std::vector<std::string>>(&v)) return *a;
+    throw std::runtime_error(key + " is not an array of strings");
 }
 
 bool Gguf::boolean(const std::string & key) const {

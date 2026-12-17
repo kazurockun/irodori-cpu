@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,13 +14,29 @@ namespace irodori {
 /** A model's linear layers, each packed once for the kernels at their precision and applied to rows of activations. */
 class Linears {
 public:
-    Linears(const Gguf & model, const Kernels & kernels, Precision precision) : m_(model), k_(kernels), precision_(precision) {}
+    enum class Use { Once, EachStep };
+
+    Linears(const Gguf & model, const Kernels & kernels, Use use)
+        : m_(model), k_(kernels), use_(use), packed_(std::make_shared<Shared>()) {}
 
     /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
     void add(const std::string & weight, const std::string & bias = "");
+    void add(const Tensor & weight, const Tensor * bias);
+
+    /** Copies an F32 norm vector out of the file while packing adjacent layers so later requests never re-fault it. */
+    void add_norm(const std::string & name);
+    const std::vector<float> & norm(const std::string & name) const { return packed_->norms.at(name); }
 
     /** y[rows, out] = x[rows, in] W^T + bias, for the layer added by its weight's name. */
     std::vector<float> apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const;
+
+    /** Same product into a reusable output buffer, separate from x. */
+    void apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const;
+
+    /** Several linear layers sharing one input x[rows, in], optionally fused with RMSNorm + AdaLN modulation. */
+    void apply_group(const std::vector<float> & x, int64_t rows,
+                     std::initializer_list<std::pair<std::string, std::vector<float> *>> targets,
+                     const RmsModulate * mod = nullptr, std::vector<float> * work = nullptr) const;
 
     int64_t out(const std::string & weight) const { return get(weight).out; }
 
@@ -31,10 +48,17 @@ private:
     };
     const Layer & get(const std::string & weight) const;
 
+    // A copy shares the layers, which nothing changes once they are added: the syntheses that run beside each other
+    // (--parallel) multiply the same packed weights.
+    struct Shared {
+        std::map<std::string, Layer> layers;
+        std::map<std::string, std::vector<float>> norms;
+    };
+
     const Gguf & m_;
     const Kernels & k_;
-    Precision precision_;
-    std::map<std::string, Layer> layers_;
+    Use use_;
+    std::shared_ptr<Shared> packed_;
 };
 
 std::vector<float> to_f32(const Tensor & t);
