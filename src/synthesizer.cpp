@@ -81,6 +81,8 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, const Prec
       low_memory_(low_memory), text_(model, kernels, low_memory) {
     decoders_ = codec_decoders(m_);
     sampler_config_ = read_sampler_config(m_);
+    // PDD and MeanFlow step through the same few times every request; RF's depend on its steps and sway.
+    if (low_memory_ && sampler_config_.flow != Flow::Rf) modulations_ = std::make_shared<Dit::Modulations>();
     length_limits_ = read_length_limits(m_);
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     codec_hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
@@ -124,6 +126,7 @@ Synthesizer::Synthesizer(const Synthesizer & base)
       continues_(base.continues_), prefix_max_frames_(base.prefix_max_frames_), clip_frames_(base.clip_frames_),
       decode_frames_(base.decode_frames_), prefix_lufs_(base.prefix_lufs_) {
     linger_ = base.linger_;
+    if (base.modulations_) modulations_ = std::make_shared<Dit::Modulations>();
     if (dit_) sampler_.emplace(*dit_, m_);
 }
 
@@ -169,7 +172,7 @@ void Synthesizer::warm(const std::string & decoder) {
     if (low_memory_) {
         if (!duration_) duration_.emplace(m_, k_);
         if (!dit_) {
-            dit_.emplace(m_, dit_k_);
+            dit_.emplace(m_, dit_k_, modulations_.get());
             sampler_.emplace(*dit_, m_);
         }
     }
@@ -423,7 +426,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
     if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
     if (!dit_) {
-        dit_.emplace(m_, dit_k_);
+        dit_.emplace(m_, dit_k_, modulations_.get());
         sampler_.emplace(*dit_, m_);
     }
     const Dit::Prepared prepared = dit_->prepare(c);
@@ -432,6 +435,8 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Sampling);
     x = sampler_->sample(prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0, r.cancelled);
+    // The times are kept, so a held DiT need not keep the weights that made them.
+    dit_->release_modulation();
     if (frees()) {
         sampler_.reset();
         dit_.reset();

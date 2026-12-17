@@ -208,6 +208,8 @@ private:
     std::optional<LatentEncoder> prefix_;
     std::optional<CodecEncoder> encoder_;
     std::optional<Duration> duration_;
+    // A low-memory synthesizer's modulations of the DiT, kept as the DiT is built again for each request; each lane's own.
+    std::shared_ptr<Dit::Modulations> modulations_;
     std::optional<Dit> dit_;
     std::optional<Sampler> sampler_;
     std::optional<Codec> codec_;

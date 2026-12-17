@@ -54,7 +54,20 @@ struct SpeakerScale {
  */
 class Dit {
 public:
-    Dit(const Gguf & model, const Kernels & kernels);
+    /** Per block, at one time: the attention's and the FFN's shift, scale and tanh'd gate, [dim] each. */
+    struct Modulation {
+        std::vector<float> attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate;
+    };
+    /** The modulations of each time (t, delta) a step has visited. */
+    using Modulations = std::map<std::pair<float, float>, std::vector<Modulation>>;
+
+    /**
+     * With `cache`, which outlives it, the DiT keeps its modulations there rather than in itself, and packs the
+     * weights that make them (the time MLP and each block's AdaLN) only when a time is not in it, for as long as
+     * release_modulation() leaves them: a low-memory synthesizer's DiT, built again for each request, then packs them
+     * once for the schedule a PDD or MeanFlow model always takes (a tenth of v5's DiT).
+     */
+    Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr);
 
     bool meanflow() const { return flow_ == Flow::MeanFlow; }
     bool guided() const { return flow_ == Flow::Rf; }
@@ -92,15 +105,17 @@ public:
     /** The time condition, [3 * dim], for checks. */
     std::vector<float> condition(float t, float delta) const;
 
+    /** Frees the weights packed for the modulations of a DiT with a cache; they are packed again on a time it lacks. */
+    void release_modulation() { if (cache_) mod_.reset(); }
+
     int64_t dim() const { return dim_; }
 
 private:
-    /** Per block, at one time: the attention's and the FFN's shift, scale and tanh'd gate, [dim] each. */
-    struct Modulation {
-        std::vector<float> attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate;
-    };
-
     const std::vector<Modulation> & modulation(float t, float delta);
+    /** Adds the time MLP and the AdaLN layers to `linears`. */
+    void add_modulation(Linears & linears) const;
+    /** The linears that hold the time MLP and the AdaLN layers, packed now if the DiT has a cache. */
+    const Linears & modulation_linears() const;
 
     const Gguf & m_;
     const Kernels & k_;
@@ -108,7 +123,9 @@ private:
     int64_t dim_, heads_, layers_, timestep_dim_, latent_dim_;
     float eps_, theta_;
     Linears linears_;
-    std::map<std::pair<float, float>, std::vector<Modulation>> modulations_;
+    Modulations modulations_;
+    Modulations * cache_ = nullptr;
+    mutable std::optional<Linears> mod_;  // with a cache: the time MLP's and AdaLN's weights, while packed
     // A continuation's projections of the prefix, loaded by the first: a Linears of the Dit's own, since linears_ is
     // shared with the Dits of the syntheses beside it (--parallel), which read it while this one would add to it.
     std::optional<Linears> prefix_;
