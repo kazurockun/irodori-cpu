@@ -43,6 +43,14 @@ public:
     /** Whether the model holds the encoder of `condition`. */
     bool has(Condition condition) const { return has_[(int) condition]; }
 
+    /**
+     * Drops the embedding tables' file pages this process faulted in reading rows: in streaming (low-memory) mode
+     * nothing else releases them, so each new vocabulary a request touches stays in the idle RSS (measured
+     * RssFile 8.1 -> 20.6 MiB over 32 varied sentences). The rows are copied out before this is called; the next
+     * encode faults its rows in again. Whole interior pages only, as Gguf::release takes them.
+     */
+    void release_embeddings() const;
+
     int64_t dim() const { return dim_; }
     int64_t max_tokens() const { return max_tokens_; }
 

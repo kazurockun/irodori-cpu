@@ -167,6 +167,12 @@ const Linears & TextEncoder::linears(Condition c) const {
     return *captions_->linears;
 }
 
+void TextEncoder::release_embeddings() const {
+    if (!streaming_) return;
+    m_.release(m_.tensor("text.embd"));
+    if (has_[(int) Condition::Caption] || has_[(int) Condition::Style]) m_.release(m_.tensor("caption.embd"));
+}
+
 const char * TextEncoder::projector(Condition c) {
     return c == Condition::Text ? "text." : c == Condition::Caption ? "caption." : "style.";
 }

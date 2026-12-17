@@ -151,6 +151,7 @@ Synthesizer::Hold::~Hold() {
 
 void Synthesizer::release_stages() {
     if (!low_memory_) return;
+    text_.release_embeddings();
     duration_.reset();
     prefix_.reset();
     encoder_.reset();
@@ -354,7 +355,11 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             if (low_memory_) style_cache_.put(style, {c.style, c.style_tokens});
         }
     }
-    if (low_memory_) trim_memory();
+    if (low_memory_) {
+        // The conditions are copied out; the embedding rows' file pages need not stay in the idle RSS (F1).
+        text_.release_embeddings();
+        trim_memory();
+    }
     c.speaker = voice.speaker;
     c.speaker_tokens = voice.tokens;
     float predicted = 0;
