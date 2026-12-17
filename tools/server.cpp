@@ -82,6 +82,7 @@ struct Model {
         for (const auto & [name, path] : o.voices) voices.emplace(name, synth.load_voice(path));
         synth.release_speaker_encoder();
         synth.set_linger(o.linger);  // a request's sentences keep the stages; the lanes copy it
+        if (o.idle_budget_mib > 0) synth.set_idle_budget(o.idle_budget_mib);
         for (int i = 1; i < o.parallel; i++) lanes.push_back(std::make_unique<Synthesizer>(synth));
     }
 };

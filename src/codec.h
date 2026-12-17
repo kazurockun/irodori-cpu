@@ -40,6 +40,9 @@ public:
     /** Frees the decoder's persistent buffers and per-thread chunk/kernel scratch. */
     void release_buffers();
 
+    /** The packed weights' own bytes (not the decode buffers): the idle-budget account. */
+    int64_t weights_bytes() const;
+
     /** The latent frames on either side of a frame that its samples depend on. */
     int reach() const { return reach_; }
 

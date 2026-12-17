@@ -131,6 +131,13 @@ void Codec::release_buffers() {
     });
 }
 
+int64_t Codec::weights_bytes() const {
+    int64_t total = 0;
+    for (const auto & [name, c] : weights_->convs) total += c.bytes();
+    for (const auto & [name, sn] : weights_->snakes) total += (int64_t) (sn.alpha.size() + sn.inv_alpha.size()) * 4;
+    return total;
+}
+
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage, const Emit & emit,
                                  const std::function<bool()> & cancelled) const {
     if (latent.size() % latent_dim_ != 0) throw std::runtime_error("the latent is not whole frames");

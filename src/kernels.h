@@ -68,6 +68,11 @@ struct Packed {
     std::vector<int32_t> sums;    // int8, AVX-512's layout: -128 times the sum of each such row's values
 };
 
+/** The bytes a Packed holds of its own (not the file's, where it reads the weight in place): the idle-budget account. */
+inline int64_t packed_bytes(const Packed & p) {
+    return (int64_t) p.store.get_deleter().bytes + (int64_t) (p.scales.size() + p.sums.size()) * 4;
+}
+
 /** The snake activation, x + sin^2(alpha x) inv_alpha, alpha and inv_alpha per channel. */
 struct Snake {
     const float * alpha;

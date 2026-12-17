@@ -96,6 +96,13 @@ CommandLine parse(int argc, char ** argv) {
             char * end = nullptr;
             o.linger = std::strtod(v.c_str(), &end);
             if (v.empty() || *end || !(o.linger >= 0 && o.linger <= 86400)) throw std::runtime_error("--linger takes seconds from 0 to 86400");
+        } else if (a == "--idle-budget-mib") {
+            const std::string v = value();
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), o.idle_budget_mib);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || o.idle_budget_mib < 1 || o.idle_budget_mib > 65536) {
+                throw std::runtime_error("--idle-budget-mib takes an integer from 1 to 65536");
+            }
+            o.low_memory = true;  // an idle budget is low memory with a retained share
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
         } else if (a == "--parallel" && std::string(argv[1]) != "say") {
@@ -124,6 +131,9 @@ CommandLine parse(int argc, char ** argv) {
         } else {
             throw std::runtime_error("unknown argument " + a);
         }
+    }
+    if (o.idle_budget_mib > 0 && o.parallel > 1) {
+        throw std::runtime_error("--idle-budget-mib keeps one synthesizer's retained share; run with --parallel 1");
     }
     if (o.linger > 0 && !o.low_memory) {
         throw std::runtime_error("--linger keeps the stages that --low-memory builds for each request; give --low-memory too, or leave out --linger");
@@ -198,6 +208,8 @@ int options_command(const CommandLine & o, const Options & options, const std::s
                 "  --precision P[,PART=P]...  %s; P is f32, bf16 or int8, a PART dit, codec or attention (f32 or bf16)\n"
                 "  --low-memory               builds each stage when it runs and frees it after\n"
                 "  --linger SECONDS           with --low-memory, keeps the stages built for that long after a request\n"
+                "  --idle-budget-mib MIB      Adaptive Low: keeps the most useful packed weights between requests, up to\n"
+                "                             an idle RSS budget of MIB (implies --low-memory; --parallel 1)\n"
                 "  --add-voice NAME=FILE      a voice file the worker and serve take by NAME\n",
                 threads(), threads_reason().c_str(), precisions_name(run).c_str());
     return 0;
@@ -258,6 +270,7 @@ int serve(int argc, char ** argv) {
         }
         Synthesizer synth(model, kernels, o.precision, o.low_memory);
         synth.set_linger(o.linger);
+        if (o.idle_budget_mib > 0) synth.set_idle_budget(o.idle_budget_mib);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {

@@ -332,7 +332,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
     const std::string information = ",\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(info_name(model, synth)) +
                                     ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "],\"low_memory\":" +
-                                    (synth.low_memory() ? "true" : "false") + ",\"linger\":" + number_json(o.linger) + ",\"precision\":" + json_string(precisions_name(o.precision)) +
+                                    (synth.low_memory() ? "true" : "false") + ",\"linger\":" + number_json(o.linger) + ",\"idle_budget_mib\":" + std::to_string(synth.idle_budget()) + ",\"precision\":" + json_string(precisions_name(o.precision)) +
                                     ",\"parallel\":" + std::to_string(o.parallel) + ",\"options\":" + options.json() + "}";
     // With --parallel 1 the reading thread speaks each request itself, as before there were lanes.
     std::optional<Lanes> lanes;
@@ -407,13 +407,61 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                 write_line("{\"type\":\"end\",\"id\":" + json_string(id) + information + "}");
                 continue;
             }
+            if (kind == "status" || kind == "set_budget" || kind == "release") {
+                // Adaptive Low's control, without a restart: status reports the budget, the retained account and
+                // the RSS; set_budget (mib) lowers at once (or at a burst's end) and raises without packing;
+                // release (scope "budget" or "full") trims to the budget or drops everything retained, the
+                // budget itself kept either way. A release ends a burst: the explicit command outranks --linger.
+                if (lanes) throw RequestError("unsupported", kind + " controls the worker's one synthesizer; run the worker with --parallel 1", "type");
+                if (kind == "set_budget") {
+                    const JsonScalar * mib = member("mib");
+                    const std::optional<int64_t> value = mib ? whole_number(*mib, 0) : std::nullopt;
+                    if (!value || *value < 0 || *value > 65536) {
+                        throw RequestError("invalid_argument", "set_budget takes mib, an integer from 0 (plain low memory) to 65536", "mib");
+                    }
+                    for (const auto & [key, v] : request) {
+                        if (key != "type" && key != "id" && key != "mib") throw RequestError("invalid_argument", "set_budget takes mib alone besides type and id", key);
+                    }
+                    if (*value > 0 && !synth.low_memory()) {
+                        throw RequestError("invalid_argument", "an idle budget needs a low-memory worker; give --low-memory or --idle-budget-mib", "mib");
+                    }
+                    synth.set_idle_budget((int) *value);
+                } else if (kind == "release") {
+                    std::string scope = "budget";
+                    for (const auto & [key, value] : request) {
+                        if (key == "scope" && std::holds_alternative<std::string>(value)) scope = std::get<std::string>(value);
+                        else if (key != "type" && key != "id") throw RequestError("invalid_argument", "release takes scope alone besides type and id", key);
+                    }
+                    if (scope != "budget" && scope != "full") {
+                        throw RequestError("invalid_argument", "release scope is \"budget\" or \"full\"", "scope");
+                    }
+                    lingering.reset();  // ends a burst, trimming to the budget; a full release then drops the rest
+                    if (scope == "full") synth.release_all();
+                    else synth.release_to_budget();
+                } else {
+                    for (const auto & [key, v] : request) {
+                        if (key != "type" && key != "id") throw RequestError("invalid_argument", "status takes nothing besides type and id", key);
+                    }
+                }
+                const Synthesizer::IdleStatus st = synth.idle_status();
+                std::string items;
+                for (const auto & item : st.items) {
+                    items += (items.empty() ? "" : ",") + std::string("{\"name\":") + json_string(item.name) +
+                             ",\"bytes\":" + std::to_string(item.bytes) + "}";
+                }
+                write_line("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"budget_mib\":" + std::to_string(st.budget_mib) +
+                           ",\"base_mib\":" + std::to_string(st.base_mib) + ",\"cap_bytes\":" + std::to_string(st.cap_bytes) +
+                           ",\"retained_bytes\":" + std::to_string(st.retained_bytes) + ",\"rss_bytes\":" + std::to_string(st.rss_bytes) +
+                           ",\"burst\":" + (st.burst ? "true" : "false") + ",\"retained\":[" + items + "]}");
+                continue;
+            }
             if (kind == "warm") {
                 // The stages the next synthesize needs, built ahead of its text: with --low-memory the duration
                 // predictor, the DiT and the decoder named (codec_decoder, or the worker's default), kept for --linger
                 // seconds; resident, the distilled decoder named, if not yet built.
                 if (lanes) throw RequestError("unsupported", "warm builds the stages of the worker's one synthesis; run the worker with --parallel 1", "type");
-                if (synth.low_memory() && !lingers) {
-                    throw RequestError("invalid_argument", "with --low-memory the stages a warm builds would be kept until the next request alone; give --linger", "type");
+                if (synth.low_memory() && !lingers && !synth.adaptive()) {
+                    throw RequestError("invalid_argument", "with --low-memory the stages a warm builds would be kept until the next request alone; give --linger or --idle-budget-mib", "type");
                 }
                 Values values = defaults;
                 for (const auto & [key, value] : request) {
@@ -429,7 +477,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                 write_line("{\"type\":\"end\",\"id\":" + json_string(id) + took + "}");
                 continue;
             }
-            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, warm, info and cancel", "type");
+            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, warm, info, status, set_budget, release and cancel", "type");
             // A synthesize ends the chunks under its id: the speech it continues, or a refused request's, which it frees.
             if (dropping.erase(id)) continue;
             std::optional<Collecting> chunks;

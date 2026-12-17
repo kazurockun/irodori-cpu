@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <stdexcept>
 #if defined(__GLIBC__)
@@ -151,6 +152,10 @@ Synthesizer::Hold::~Hold() {
 
 void Synthesizer::release_stages() {
     if (!low_memory_) return;
+    if (adaptive()) {
+        trim_to_budget();
+        return;
+    }
     text_.release_embeddings();
     duration_.reset();
     prefix_.reset();
@@ -173,7 +178,7 @@ void Synthesizer::warm(const std::string & decoder) {
     if (low_memory_) {
         if (!duration_) duration_.emplace(m_, k_, true);
         if (!dit_) {
-            dit_.emplace(m_, dit_k_, modulations_.get(), true);
+            dit_.emplace(m_, dit_k_, modulations_.get(), true, dit_retained_ ? &*dit_retained_ : nullptr);
             sampler_.emplace(*dit_, m_);
         }
         // The times of the model's own schedule (PDD's or MeanFlow's default steps), before the decoder: packed in the
@@ -181,6 +186,210 @@ void Synthesizer::warm(const std::string & decoder) {
         if (modulations_) dit_->prepare_modulations(sampler_->schedule(sampler_config_.default_steps));
     }
     codec(decoder);
+    last_decoder_ = decoder;
+    // A warm without a Hold builds up to the idle budget and trims to it; with a Hold the burst keeps it whole.
+    if (adaptive() && holds_ == 0) trim_to_budget();
+}
+
+
+namespace {
+
+/** The idle RSS with nothing retained, measured on Muse's VM (2026-12-17: 25-28 MiB after requests, embedding
+ * pages released): the budget's base, so the retained account's cap is the budget less this. */
+constexpr int kIdleBaseMib = 26;
+
+int64_t process_rss_bytes() {
+#if defined(__linux__)
+    if (FILE * f = std::fopen("/proc/self/statm", "r")) {
+        long total = 0, resident = 0;
+        const int read = std::fscanf(f, "%ld %ld", &total, &resident);
+        std::fclose(f);
+        if (read == 2) return (int64_t) resident * 4096;
+    }
+#endif
+    return 0;
+}
+
+/** How long a DiT tensor is kept as the budget shrinks: the projections every request applies first, the
+ * conditions' last (the speaker's are worth nothing while its keys and values are retained). */
+int dit_tensor_rank(const std::string & name, bool speaker_kv_retained) {
+    const size_t dot = name.rfind('.');
+    const std::string kind = dot == std::string::npos ? name : name.substr(dot + 1);
+    if (kind == "attn_q" || kind == "attn_k" || kind == "attn_v" || kind == "attn_o" || kind == "attn_gate") return 90;
+    if (name.find("_ada.") != std::string::npos || name.rfind("dit.cond.", 0) == 0 || name.rfind("dit.delta_cond.", 0) == 0) return 85;
+    if (kind == "attn_k_text" || kind == "attn_v_text") return 80;
+    if (kind.rfind("ffn_", 0) == 0) return 70;
+    if (kind == "attn_k_speaker" || kind == "attn_v_speaker") return speaker_kv_retained ? 10 : 60;
+    if (kind == "attn_k_caption" || kind == "attn_v_caption" || kind == "attn_k_style" || kind == "attn_v_style") return 30;
+    return 20;  // in_proj and the out heads, repacked by each constructor in any case
+}
+
+}  // namespace
+
+int64_t Synthesizer::budget_cap_bytes() const {
+    return (int64_t) std::max(0, idle_budget_mib_ - kIdleBaseMib) * 1024 * 1024;
+}
+
+int64_t Synthesizer::modulation_bytes() const {
+    if (!modulations_) return 0;
+    int64_t total = 0;
+    for (const auto & [time, blocks] : *modulations_) {
+        for (const Dit::Modulation & m : blocks) {
+            total += (int64_t) (m.attn_shift.size() + m.attn_scale.size() + m.attn_gate.size() + m.ffn_shift.size() +
+                                m.ffn_scale.size() + m.ffn_gate.size()) * 4;
+        }
+    }
+    return total;
+}
+
+int64_t Synthesizer::condition_cache_bytes() const {
+    int64_t total = 0;
+    for (const ConditionCache * cache : {&caption_cache_, &style_cache_}) {
+        for (const auto & [key, entry] : cache->entries) total += (int64_t) entry.state.size() * 4;
+    }
+    return total;
+}
+
+void Synthesizer::trim_dit_subset(int64_t remaining) {
+    if (!dit_retained_) return;
+    if (remaining <= 0) {
+        dit_retained_.reset();
+        return;
+    }
+    const bool kv = speaker_kv_.has_value();
+    while (dit_retained_->total_bytes() > remaining) {
+        std::string worst;
+        int worst_rank = 1000;
+        int64_t worst_bytes = -1;
+        for (const std::string & name : dit_retained_->names()) {
+            const int rank = dit_tensor_rank(name, kv);
+            const int64_t bytes = dit_retained_->bytes(name);
+            if (rank < worst_rank || (rank == worst_rank && bytes > worst_bytes)) {
+                worst = name;
+                worst_rank = rank;
+                worst_bytes = bytes;
+            }
+        }
+        if (worst.empty()) break;  // only norms left, which the next constructor copies out again
+        dit_retained_->erase(worst);
+    }
+}
+
+void Synthesizer::trim_to_budget() {
+    text_.release_embeddings();
+    duration_.reset();
+    prefix_.reset();
+    encoder_.reset();
+    if (dit_) {
+        dit_retained_.emplace(dit_->linears());
+        sampler_.reset();
+        dit_.reset();
+    }
+    int64_t remaining = budget_cap_bytes();
+    const auto keep = [&](int64_t bytes) {
+        if (bytes > remaining) return false;
+        remaining -= bytes;
+        return true;
+    };
+    if (!keep(modulation_bytes()) && modulations_) modulations_->clear();
+    if (speaker_kv_ && !keep(speaker_kv_->bytes)) speaker_kv_.reset();
+    if (!keep(condition_cache_bytes())) {
+        caption_cache_ = ConditionCache{};
+        style_cache_ = ConditionCache{};
+    }
+    // The last decoder outranks the DiT subset; any other built decoder goes.
+    bool kept_decoder = false;
+    const auto consider = [&](const std::string & name, Codec & codec) {
+        const int64_t bytes = codec.weights_bytes();
+        if (name == last_decoder_) last_decoder_bytes_ = bytes;
+        if (!kept_decoder && name == last_decoder_ && keep(bytes)) {
+            kept_decoder = true;
+            codec.release_buffers();
+            return true;
+        }
+        return false;
+    };
+    for (auto it = distilled_.begin(); it != distilled_.end();) {
+        if (consider(it->first, it->second)) {
+            ++it;
+        } else {
+            it = distilled_.erase(it);
+        }
+    }
+    if (codec_ && !consider(kOwnDecoder, *codec_)) codec_.reset();
+    trim_dit_subset(remaining);
+    if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
+    trim_memory();
+}
+
+void Synthesizer::set_idle_budget(int mib) {
+    if (mib < 0) throw std::invalid_argument("the idle budget is not negative");
+    if (mib > 0 && !low_memory_) throw std::invalid_argument("an idle budget needs low memory");
+    idle_budget_mib_ = mib;
+    if (mib == 0) {
+        dit_retained_.reset();
+        speaker_kv_.reset();
+        if (holds_ == 0) release_stages();
+        return;
+    }
+    // Lowering releases now, unless a burst holds the stages, whose end trims; raising packs nothing while idle.
+    if (holds_ == 0) trim_to_budget();
+}
+
+void Synthesizer::release_to_budget() {
+    if (!low_memory_) return;
+    if (adaptive()) {
+        trim_to_budget();
+    } else {
+        release_stages();
+    }
+}
+
+void Synthesizer::release_all() {
+    if (!low_memory_) return;
+    text_.release_embeddings();
+    duration_.reset();
+    prefix_.reset();
+    encoder_.reset();
+    sampler_.reset();
+    dit_.reset();
+    dit_retained_.reset();
+    speaker_kv_.reset();
+    if (modulations_) modulations_->clear();
+    caption_cache_ = ConditionCache{};
+    style_cache_ = ConditionCache{};
+    if (codec_) codec_->release_buffers();
+    for (auto & entry : distilled_) entry.second.release_buffers();
+    codec_.reset();
+    distilled_.clear();
+    if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
+    trim_memory();
+}
+
+Synthesizer::IdleStatus Synthesizer::idle_status() const {
+    IdleStatus status;
+    status.budget_mib = idle_budget_mib_;
+    status.base_mib = kIdleBaseMib;
+    status.cap_bytes = budget_cap_bytes();
+    status.rss_bytes = process_rss_bytes();
+    status.burst = holds_ > 0;
+    const auto add = [&](const std::string & name, int64_t bytes) {
+        if (bytes <= 0) return;
+        status.items.push_back({name, bytes});
+        status.retained_bytes += bytes;
+    };
+    add("modulations", modulation_bytes());
+    if (speaker_kv_) add("speaker_kv", speaker_kv_->bytes);
+    add("condition_caches", condition_cache_bytes());
+    if (codec_) add(std::string("decoder:") + kOwnDecoder, codec_->weights_bytes());
+    for (const auto & [name, codec] : distilled_) add("decoder:" + name, codec.weights_bytes());
+    if (dit_) {
+        add("dit", dit_->linears().total_bytes());
+    } else if (dit_retained_) {
+        add("dit_subset", dit_retained_->total_bytes());
+    }
+    if (duration_) add("duration", duration_->bytes());
+    return status;
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
@@ -434,10 +643,38 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
     if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
     if (!dit_) {
-        dit_.emplace(m_, dit_k_, modulations_.get(), low_memory_);
+        dit_.emplace(m_, dit_k_, modulations_.get(), low_memory_, dit_retained_ ? &*dit_retained_ : nullptr);
         sampler_.emplace(*dit_, m_);
     }
-    const Dit::Prepared prepared = dit_->prepare(c);
+    // Adaptive Low keeps the voice's speaker keys and values between requests: the same voice's prepare then
+    // neither packs the speaker projections nor applies them. Keyed by a hash of the voice's condition, so a
+    // different voice replaces them and never reads another's.
+    uint64_t voice_hash = 0;
+    const Dit::Prepared * speaker_kv = nullptr;
+    if (adaptive() && reference && voice.tokens > 0) {
+        voice_hash = 1469598103934665603ull;
+        const auto * bytes = reinterpret_cast<const uint8_t *>(voice.speaker.data());
+        for (size_t i = 0; i < voice.speaker.size() * sizeof(float); i++) {
+            voice_hash ^= bytes[i];
+            voice_hash *= 1099511628211ull;
+        }
+        voice_hash ^= (uint64_t) voice.tokens;
+        if (speaker_kv_ && speaker_kv_->voice_hash == voice_hash) speaker_kv = &speaker_kv_->prepared;
+    }
+    const Dit::Prepared prepared = dit_->prepare(c, speaker_kv);
+    if (adaptive() && reference && voice.tokens > 0 && !speaker_kv) {
+        SpeakerKv kv;
+        kv.voice_hash = voice_hash;
+        kv.prepared.tokens[Dit::Prepared::Speaker] = prepared.tokens[Dit::Prepared::Speaker];
+        kv.prepared.blocks.resize(prepared.blocks.size());
+        for (size_t i = 0; i < prepared.blocks.size(); i++) {
+            kv.prepared.blocks[i].k[Dit::Prepared::Speaker] = prepared.blocks[i].k[Dit::Prepared::Speaker];
+            kv.prepared.blocks[i].v[Dit::Prepared::Speaker] = prepared.blocks[i].v[Dit::Prepared::Speaker];
+            kv.bytes += (int64_t) (kv.prepared.blocks[i].k[Dit::Prepared::Speaker].size() +
+                                   kv.prepared.blocks[i].v[Dit::Prepared::Speaker].size()) * 4;
+        }
+        speaker_kv_ = std::move(kv);
+    }
     out.text_seconds = seconds_since(t0);
 
     t0 = std::chrono::steady_clock::now();
@@ -446,8 +683,19 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     // The times are kept, so a held DiT need not keep the weights that made them.
     dit_->release_modulation();
     if (frees()) {
-        sampler_.reset();
-        dit_.reset();
+        if (adaptive()) {
+            // The DiT's packed layers become the retained subset, trimmed now so the decoder stage's peak carries
+            // only the budget's share; the decoder's own size is reserved, as it outranks the subset.
+            dit_retained_.emplace(dit_->linears());
+            sampler_.reset();
+            dit_.reset();
+            const int64_t reserved = modulation_bytes() + (speaker_kv_ ? speaker_kv_->bytes : 0) + condition_cache_bytes() +
+                                     last_decoder_bytes_;
+            trim_dit_subset(std::max<int64_t>(0, budget_cap_bytes() - reserved));
+        } else {
+            sampler_.reset();
+            dit_.reset();
+        }
         if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
         trim_memory();
     }
@@ -482,10 +730,15 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     out.samples = codec.decode(x, nullptr, emit, r.cancelled);
     if (skip > 0) out.samples.erase(out.samples.begin(), out.samples.begin() + (std::ptrdiff_t) std::min<int64_t>(skip, (int64_t) out.samples.size()));
     if (frees()) {
-        codec.release_buffers();
-        codec_.reset();
-        distilled_.clear();
-        trim_memory();
+        if (adaptive()) {
+            last_decoder_ = r.decoder;
+            trim_to_budget();
+        } else {
+            codec.release_buffers();
+            codec_.reset();
+            distilled_.clear();
+            trim_memory();
+        }
     }
     out.codec_seconds = seconds_since(t0);
     if (r.cancelled && r.cancelled()) return {};

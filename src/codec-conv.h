@@ -29,6 +29,9 @@ struct CodecConv {
     double macs(int64_t t, int64_t dilation = 1) const;
 
     const Packed * bins() const { return spectrum.empty() ? nullptr : spectrum.data(); }
+
+    /** The bytes it holds of its own: the idle-budget account. */
+    int64_t bytes() const;
 };
 
 }  // namespace irodori

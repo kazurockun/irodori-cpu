@@ -73,7 +73,16 @@ public:
      * conditions the request lacks (caption and style together were 41.4 MiB of every pack). The caller must not
      * share the DiT between threads that prepare at once; a resident DiT packs everything as before.
      */
-    Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr, bool lazy_conditions = false);
+    /**
+     * With `adopt`, the DiT starts from those packed layers (the idle budget's retained subset) and packs the rest;
+     * linears() then gives them all back. The caller must not use `adopt` beside it.
+     */
+    Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr, bool lazy_conditions = false,
+        Linears * adopt = nullptr);
+
+    /** Its packed layers, for the idle budget to retain a subset of once the DiT itself goes. */
+    Linears & linears() { return linears_; }
+    const Linears & linears() const { return linears_; }
 
     bool meanflow() const { return flow_ == Flow::MeanFlow; }
     bool guided() const { return flow_ == Flow::Rf; }
@@ -96,7 +105,11 @@ public:
         int64_t target_start = 0;
         std::vector<Block> blocks;
     };
-    Prepared prepare(const Conditions & c);
+    /**
+     * With `speaker_kv`, a Prepared whose speaker keys and values an earlier prepare() of the same voice made,
+     * those are taken as they are and the speaker's projections are neither packed nor applied.
+     */
+    Prepared prepare(const Conditions & c, const Prepared * speaker_kv = nullptr);
 
     /** Called with each block's output [branches * S, dim], for checks. */
     using Block = std::function<void(int block, const std::vector<float> & x)>;

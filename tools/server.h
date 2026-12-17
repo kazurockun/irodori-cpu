@@ -18,6 +18,7 @@ struct CommandLine {
     int parallel = 1;  // syntheses at once (--parallel), each on threads() / parallel threads
     bool low_memory = false;
     double linger = 0;  // seconds a low-memory synthesizer keeps its stages after a request (--linger)
+    int idle_budget_mib = 0;  // Adaptive Low's idle RSS budget in MiB (--idle-budget-mib); implies low memory
     Precisions precision{Precision::Int8, Precision::Int8, Precision::F32};
 
     http::Config http;

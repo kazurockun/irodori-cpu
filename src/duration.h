@@ -79,6 +79,9 @@ public:
 
     TokenLayout layout(const std::vector<int32_t> & ids) const;
 
+    /** Its packed layers' own bytes: the idle-budget account. */
+    int64_t bytes() const { return linears_.total_bytes() + (int64_t) null_speaker_.size() * 4; }
+
     /** Throws RequestError, naming the option, unless the runtime takes `options` as given. */
     void check(const LengthOptions & options, bool continuation = false) const;
 

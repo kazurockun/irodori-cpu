@@ -86,4 +86,22 @@ void Linears::apply_group(const std::vector<float> & x, int64_t rows,
     k_.linear_group(x.data(), rows, outs.data(), (int) outs.size(), mod, work_ptr);
 }
 
+int64_t Linears::bytes(const std::string & weight) const {
+    const Layer & l = get(weight);
+    return packed_bytes(l.w) + (int64_t) l.bias.size() * 4;
+}
+
+int64_t Linears::total_bytes() const {
+    int64_t total = 0;
+    for (const auto & [name, l] : packed_->layers) total += packed_bytes(l.w) + (int64_t) l.bias.size() * 4;
+    for (const auto & [name, v] : packed_->norms) total += (int64_t) v.size() * 4;
+    return total;
+}
+
+std::vector<std::string> Linears::names() const {
+    std::vector<std::string> out;
+    for (const auto & [name, l] : packed_->layers) out.push_back(name);
+    return out;
+}
+
 }  // namespace irodori

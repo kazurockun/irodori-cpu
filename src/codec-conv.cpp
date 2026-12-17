@@ -64,6 +64,14 @@ CodecConv::CodecConv(const Gguf & m, const Kernels & kernels, const std::string 
     m.release(weight);
 }
 
+int64_t CodecConv::bytes() const {
+    int64_t total = packed_bytes(w) + (int64_t) (products_bias.size() + taps.size() + bias.size()) * 4;
+    for (const Packed & p : spectrum) total += packed_bytes(p);
+    for (const Packed & p : products) total += packed_bytes(p);
+    for (const std::vector<float> & v : in_place) total += (int64_t) v.size() * 4;
+    return total;
+}
+
 double CodecConv::macs(int64_t t, int64_t dilation) const {
     if (!products.empty()) return upsample::macs(t, in, products[0].out);
     if (spectrum.empty()) return (double) t * in * out * k;

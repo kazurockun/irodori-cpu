@@ -51,8 +51,9 @@ Flow flow_of(const Gguf & m) {
     throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow, rf_velocity and pdd are supported");
 }
 
-Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool lazy_conditions)
-    : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep), cache_(cache), lazy_conditions_(lazy_conditions) {
+Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool lazy_conditions, Linears * adopt)
+    : m_(model), k_(kernels), linears_(adopt ? *adopt : Linears(model, kernels, Linears::Use::EachStep)), cache_(cache),
+      lazy_conditions_(lazy_conditions) {
     flow_ = flow_of(m_);
     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
     heads_ = (int64_t) m_.u64("irodori-tts.dit.num_heads");
@@ -92,12 +93,12 @@ Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool 
         const std::string b = "dit.blk." + std::to_string(i) + ".";
         for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "attn_k_text", "attn_v_text",
                                "ffn_gate", "ffn_up", "ffn_down"}) {
-            linears_.add(b + w);
+            linears_.ensure(b + w);
         }
         if (!lazy_conditions_) {
             for (const char * w : {"attn_k_speaker", "attn_v_speaker", "attn_k_caption", "attn_v_caption", "attn_k_style",
                                    "attn_v_style"}) {
-                if (m_.has_tensor(b + w)) linears_.add(b + w);
+                if (m_.has_tensor(b + w)) linears_.ensure(b + w);
             }
         }
         linears_.add_norm(b + "q_norm");
@@ -189,7 +190,7 @@ const std::vector<Dit::Modulation> & Dit::modulation(float t, float delta) {
     return cache.emplace(key, std::move(mods)).first->second;
 }
 
-Dit::Prepared Dit::prepare(const Conditions & c) {
+Dit::Prepared Dit::prepare(const Conditions & c, const Prepared * speaker_kv) {
     Prepared p;
     const std::vector<float> * rows[] = {&c.text, &c.untagged, &c.speaker, &c.speaker_noise, &c.caption, &c.style, &c.prefix};
     const int64_t tokens[] = {c.text_tokens, c.untagged_tokens, c.speaker_tokens, c.speaker_noise.empty() ? 0 : c.speaker_tokens,
@@ -212,6 +213,7 @@ Dit::Prepared Dit::prepare(const Conditions & c) {
     if (lazy_conditions_) {
         for (int s = 0; s < Prepared::Sections; s++) {
             if (tokens[s] == 0 || s == Prepared::Text || s == Prepared::Untagged || s == Prepared::Prefix) continue;
+            if (s == Prepared::Speaker && speaker_kv) continue;
             for (int64_t i = 0; i < layers_; i++) {
                 const std::string b = "dit.blk." + std::to_string(i) + ".";
                 linears_.ensure(b + "attn_k_" + kSectionWeights[s]);
@@ -227,6 +229,11 @@ Dit::Prepared Dit::prepare(const Conditions & c) {
         for (int s = 0; s < Prepared::Sections; s++) {
             const int64_t n = tokens[s];
             if (n == 0) continue;
+            if (s == Prepared::Speaker && speaker_kv) {
+                block.k[s] = speaker_kv->blocks[(size_t) i].k[s];
+                block.v[s] = speaker_kv->blocks[(size_t) i].v[s];
+                continue;
+            }
             const std::string name = kSectionWeights[s];
             (s == Prepared::Prefix ? *prefix_ : linears_).apply_group(*rows[s], n, {{b + "attn_k_" + name, &block.k[s]}, {b + "attn_v_" + name, &block.v[s]}});
             std::vector<float> & ks = block.k[s];

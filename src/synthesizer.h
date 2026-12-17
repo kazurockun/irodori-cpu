@@ -132,6 +132,41 @@ public:
     void set_linger(double seconds) { linger_ = seconds; }
     bool holding() const { return holds_ > 0; }
 
+    /**
+     * Adaptive Low (--idle-budget-mib): a low-memory synthesizer keeps, between requests, the packed weights that
+     * save the most time for their bytes, up to an idle budget in MiB of RSS: the AdaLN modulations, the voice's
+     * speaker keys and values, the caption/style condition caches, the last decoder, then a subset of the DiT's
+     * packed tensors. The account is strict: retained bytes never pass the budget less a measured base (the idle
+     * RSS with nothing retained); the real RSS is reported beside it, not promised. A Hold (--linger) is the
+     * separate burst permission: while it lives the stages stay whole above the budget, and its end trims back to
+     * the budget. Nothing is packed while idle: lowering the budget releases at once (or at the Hold's end),
+     * raising it only lets the next request retain more. 0, the default, is plain low memory. One synthesizer at
+     * a time: not for --parallel lanes.
+     */
+    void set_idle_budget(int mib);
+    int idle_budget() const { return idle_budget_mib_; }
+    bool adaptive() const { return idle_budget_mib_ > 0; }
+
+    struct RetainedItem {
+        std::string name;
+        int64_t bytes = 0;
+    };
+    struct IdleStatus {
+        int budget_mib = 0;
+        int base_mib = 0;
+        int64_t cap_bytes = 0;       // the strict account's limit: (budget - base) MiB, at least 0
+        int64_t retained_bytes = 0;  // the account as it stands (a burst's whole stages count whole)
+        int64_t rss_bytes = 0;       // the process's resident set, 0 where it cannot be read
+        bool burst = false;          // a Hold keeps the stages whole above the budget
+        std::vector<RetainedItem> items;
+    };
+    IdleStatus idle_status() const;
+
+    /** Trims what is retained to the idle budget now, a burst's stages included; the budget itself stays. */
+    void release_to_budget();
+    /** Drops everything retained, the modulations and caches included; the budget itself stays. */
+    void release_all();
+
     struct Result {
         std::vector<float> samples;
         int frames = 0;
@@ -197,6 +232,15 @@ private:
     /** Whether a stage is freed once its part of a request is done: low memory with no Hold. */
     bool frees() const { return low_memory_ && holds_ == 0; }
 
+    /** The idle budget's strict account limit in bytes. */
+    int64_t budget_cap_bytes() const;
+    int64_t modulation_bytes() const;
+    int64_t condition_cache_bytes() const;
+    /** Trims the retained items to the budget in priority order, converting any built stages; idle only. */
+    void trim_to_budget();
+    /** Erases the DiT subset's lowest-priority tensors until it fits `remaining` bytes. */
+    void trim_dit_subset(int64_t remaining);
+
     const Gguf & m_;
     const Kernels & k_;
     const Kernels dit_k_, codec_k_;
@@ -219,6 +263,19 @@ private:
     LengthLimits length_limits_;
     int sample_rate_ = 0, codec_hop_ = 0;
     ConditionCache caption_cache_, style_cache_;
+    // Adaptive Low's state: the budget, the DiT subset retained between requests, the voice's speaker keys and
+    // values (keyed by a hash of the voice's condition), and the last decoder's size, reserved while the DiT
+    // subset is trimmed mid-request so the decoder, which outranks it, still fits.
+    int idle_budget_mib_ = 0;
+    std::optional<Linears> dit_retained_;
+    struct SpeakerKv {
+        uint64_t voice_hash = 0;
+        Dit::Prepared prepared;  // only the speaker section is filled
+        int64_t bytes = 0;
+    };
+    std::optional<SpeakerKv> speaker_kv_;
+    std::string last_decoder_;
+    int64_t last_decoder_bytes_ = 0;
     TailCut tail_;
     std::string caption_prefix_, style_prefix_;
     int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0, speaker_dim_ = 0;

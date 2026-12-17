@@ -46,6 +46,13 @@ public:
 
     int64_t out(const std::string & weight) const { return get(weight).out; }
 
+    /** The idle-budget account: a layer's own bytes, every layer's and norm's, and the packed layers' names. */
+    int64_t bytes(const std::string & weight) const;
+    int64_t total_bytes() const;
+    std::vector<std::string> names() const;
+    /** Drops a packed layer (the idle budget's eviction); a later ensure() packs it again. Not on a shared copy. */
+    void erase(const std::string & weight) { packed_->layers.erase(weight); }
+
 private:
     struct Layer {
         Packed w;
