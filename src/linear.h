@@ -23,6 +23,12 @@ public:
     void add(const std::string & weight, const std::string & bias = "");
     void add(const Tensor & weight, const Tensor * bias);
 
+    /** Whether the layer `weight` is packed; ensure() packs it where it is not, for a layer only some requests use. */
+    bool has(const std::string & weight) const { return packed_->layers.count(weight) > 0; }
+    void ensure(const std::string & weight, const std::string & bias = "") {
+        if (!has(weight)) add(weight, bias);
+    }
+
     /** Copies an F32 norm vector out of the file while packing adjacent layers so later requests never re-fault it. */
     void add_norm(const std::string & name);
     const std::vector<float> & norm(const std::string & name) const { return packed_->norms.at(name); }

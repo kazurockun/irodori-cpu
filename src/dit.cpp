@@ -51,8 +51,8 @@ Flow flow_of(const Gguf & m) {
     throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow, rf_velocity and pdd are supported");
 }
 
-Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache)
-    : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep), cache_(cache) {
+Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool lazy_conditions)
+    : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep), cache_(cache), lazy_conditions_(lazy_conditions) {
     flow_ = flow_of(m_);
     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
     heads_ = (int64_t) m_.u64("irodori-tts.dit.num_heads");
@@ -90,12 +90,15 @@ Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache)
     }
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
-        for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "attn_k_text", "attn_v_text", "attn_k_speaker",
-                               "attn_v_speaker", "ffn_gate", "ffn_up", "ffn_down"}) {
+        for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "attn_k_text", "attn_v_text",
+                               "ffn_gate", "ffn_up", "ffn_down"}) {
             linears_.add(b + w);
         }
-        for (const char * w : {"attn_k_caption", "attn_v_caption", "attn_k_style", "attn_v_style"}) {
-            if (m_.has_tensor(b + w)) linears_.add(b + w);
+        if (!lazy_conditions_) {
+            for (const char * w : {"attn_k_speaker", "attn_v_speaker", "attn_k_caption", "attn_v_caption", "attn_k_style",
+                                   "attn_v_style"}) {
+                if (m_.has_tensor(b + w)) linears_.add(b + w);
+            }
         }
         linears_.add_norm(b + "q_norm");
         linears_.add_norm(b + "k_norm");
@@ -204,6 +207,16 @@ Dit::Prepared Dit::prepare(const Conditions & c) {
             const std::string b = "dit.blk." + std::to_string(i) + ".";
             prefix_->add(b + "attn_k_prefix");
             prefix_->add(b + "attn_v_prefix");
+        }
+    }
+    if (lazy_conditions_) {
+        for (int s = 0; s < Prepared::Sections; s++) {
+            if (tokens[s] == 0 || s == Prepared::Text || s == Prepared::Untagged || s == Prepared::Prefix) continue;
+            for (int64_t i = 0; i < layers_; i++) {
+                const std::string b = "dit.blk." + std::to_string(i) + ".";
+                linears_.ensure(b + "attn_k_" + kSectionWeights[s]);
+                linears_.ensure(b + "attn_v_" + kSectionWeights[s]);
+            }
         }
     }
     const int64_t head_dim = dim_ / heads_;

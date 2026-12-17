@@ -63,7 +63,9 @@ struct TokenLayout {
  */
 class Duration {
 public:
-    Duration(const Gguf & model, const Kernels & kernels);
+    /** With `lazy_conditions`, the caption and style modulation weights are packed by the first token_frames()
+     * that has those states, not by the constructor (a low-memory predictor built for each request). */
+    Duration(const Gguf & model, const Kernels & kernels, bool lazy_conditions = false);
 
     /**
      * The frames of each of `ids`, of text state text[ids, 512], with summary the speaker condition's first row or none,
@@ -90,7 +92,8 @@ public:
 
 private:
     const Gguf & m_;
-    Linears linears_;
+    mutable Linears linears_;  // mutable: lazy condition weights pack on first use, in token_frames() const
+    bool lazy_conditions_ = false;
     std::vector<float> null_speaker_;
     std::vector<int32_t> opens_, closes_;
     std::vector<uint8_t> brackets_;  // each token's bracket code; empty without spans

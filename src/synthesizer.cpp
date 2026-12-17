@@ -171,9 +171,9 @@ void Synthesizer::warm(const std::string & decoder) {
         throw RequestError("invalid_argument", "the file holds no decoder " + decoder, "codec_decoder");
     }
     if (low_memory_) {
-        if (!duration_) duration_.emplace(m_, k_);
+        if (!duration_) duration_.emplace(m_, k_, true);
         if (!dit_) {
-            dit_.emplace(m_, dit_k_, modulations_.get());
+            dit_.emplace(m_, dit_k_, modulations_.get(), true);
             sampler_.emplace(*dit_, m_);
         }
         // The times of the model's own schedule (PDD's or MeanFlow's default steps), before the decoder: packed in the
@@ -364,7 +364,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     c.speaker_tokens = voice.tokens;
     float predicted = 0;
     scope.emplace(out.stages, Stage::Duration);
-    if (!duration_) duration_.emplace(m_, k_);
+    if (!duration_) duration_.emplace(m_, k_, low_memory_);
     if (!r.length.fixed()) {
         // The speaker's summary is its condition's first row, or the learned null speaker without a reference.
         const float * summary = reference ? voice.speaker.data() : nullptr;
@@ -434,7 +434,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
     if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
     if (!dit_) {
-        dit_.emplace(m_, dit_k_, modulations_.get());
+        dit_.emplace(m_, dit_k_, modulations_.get(), low_memory_);
         sampler_.emplace(*dit_, m_);
     }
     const Dit::Prepared prepared = dit_->prepare(c);

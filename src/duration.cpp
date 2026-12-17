@@ -84,7 +84,8 @@ void check_length_options(const LengthLimits & l, const LengthOptions & o, bool 
     }
 }
 
-Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), linears_(model, kernels, Linears::Use::Once) {
+Duration::Duration(const Gguf & model, const Kernels & kernels, bool lazy_conditions)
+    : m_(model), linears_(model, kernels, Linears::Use::Once), lazy_conditions_(lazy_conditions) {
     if (m_.has("irodori-tts.duration.null_caption") && std::get<bool>(m_.values().at("irodori-tts.duration.null_caption"))) {
         throw std::runtime_error("the duration predictor has v4's null caption; only v5 is supported");
     }
@@ -114,8 +115,10 @@ Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), lin
         const std::string b = "duration.blk." + std::to_string(i) + ".";
         linears_.add_norm(b + "norm");
         linears_.add(b + "mod.weight", b + "mod.bias");
-        for (const char * w : {"caption_mod.weight", "style_mod.weight"}) {
-            if (m_.has_tensor(b + w)) linears_.add(b + w);
+        if (!lazy_conditions_) {
+            for (const char * w : {"caption_mod.weight", "style_mod.weight"}) {
+                if (m_.has_tensor(b + w)) linears_.add(b + w);
+            }
         }
         for (const char * w : {"ffn_gate", "ffn_up", "ffn_down"}) linears_.add(b + w);
     }
@@ -206,6 +209,13 @@ std::vector<float> Duration::token_frames(const std::vector<int32_t> & ids, cons
     };
     const int64_t text_dim = (int64_t) text.size() / tokens;
     const std::vector<float> caption_mean = mean(caption, text_dim), style_mean = mean(style, text_dim);
+    if (lazy_conditions_ && (!caption_mean.empty() || !style_mean.empty())) {
+        for (int64_t i = 0; i < layers_; i++) {
+            const std::string b = "duration.blk." + std::to_string(i) + ".";
+            if (!caption_mean.empty() && m_.has_tensor(b + "caption_mod.weight")) linears_.ensure(b + "caption_mod.weight");
+            if (!style_mean.empty() && m_.has_tensor(b + "style_mod.weight")) linears_.ensure(b + "style_mod.weight");
+        }
+    }
 
     std::vector<float> h = linears_.apply("duration.in_proj.weight", text, tokens);
     const int64_t dim = linears_.out("duration.in_proj.weight");

@@ -67,7 +67,13 @@ public:
      * release_modulation() leaves them: a low-memory synthesizer's DiT, built again for each request, then packs them
      * once for the schedule a PDD or MeanFlow model always takes (a tenth of v5's DiT).
      */
-    Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr);
+    /**
+     * With `lazy_conditions`, the speaker, caption and style projections are packed by the first prepare() that
+     * has those rows, not by the constructor: a low-memory DiT built for each request then packs none of the
+     * conditions the request lacks (caption and style together were 41.4 MiB of every pack). The caller must not
+     * share the DiT between threads that prepare at once; a resident DiT packs everything as before.
+     */
+    Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr, bool lazy_conditions = false);
 
     bool meanflow() const { return flow_ == Flow::MeanFlow; }
     bool guided() const { return flow_ == Flow::Rf; }
@@ -132,6 +138,7 @@ private:
     Linears linears_;
     Modulations modulations_;
     Modulations * cache_ = nullptr;
+    bool lazy_conditions_ = false;
     mutable std::optional<Linears> mod_;  // with a cache: the time MLP's and AdaLN's weights, while packed
     // A continuation's projections of the prefix, loaded by the first: a Linears of the Dit's own, since linears_ is
     // shared with the Dits of the syntheses beside it (--parallel), which read it while this one would add to it.
