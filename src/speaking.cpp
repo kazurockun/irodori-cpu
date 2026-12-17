@@ -168,6 +168,10 @@ private:
 
 Spoken speak_text(Synthesizer & synth, const Request & base, const std::string & text, const Voice & voice, bool voice_none, Split split,
                   const Synthesizer::Audio & send) {
+    // With --linger a low-memory synthesizer keeps its stages over the text's requests (its sentences in serve, the
+    // halves of one refused as too long), so that each is not packed again for the next.
+    std::optional<Synthesizer::Hold> hold;
+    if (synth.low_memory() && synth.linger() > 0) hold.emplace(synth);
     return Speaker(synth, base, voice, voice_none, send).speak_text(text, split);
 }
 

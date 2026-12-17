@@ -99,6 +99,39 @@ public:
     /** Frees the speaker encoder once all voices are loaded; a later latent voice reloads it on demand. */
     void release_speaker_encoder();
 
+    /**
+     * While a Hold lives, a low-memory synthesizer keeps the stages its requests build (the duration predictor, the DiT
+     * and its sampler, the decoders and their buffers, a continuation's encoders) from one request to the next, where
+     * it would free each after its stage: the sentences of one text, or the requests a worker takes within --linger
+     * seconds of each other. They then add to each other's peak (the DiT and the decoder at once) in exchange for not
+     * being packed again. The last Hold to end frees them, on its own thread, which must be the one that synthesizes.
+     * Nothing changes on a resident synthesizer. Holds are counted on the synthesizer's own thread alone.
+     */
+    class Hold {
+    public:
+        explicit Hold(Synthesizer & s);
+        ~Hold();
+        Hold(const Hold &) = delete;
+        Hold & operator=(const Hold &) = delete;
+
+    private:
+        Synthesizer & s_;
+    };
+
+    /** Frees what low memory builds for a request, every thread's scratch and the allocator's free pages; nothing resident. */
+    void release_stages();
+
+    /**
+     * Builds the stages a request will need before it comes: with low memory the duration predictor, the DiT and its
+     * sampler, and the decoder `decoder`, which a Hold should then keep; resident, only a distilled decoder not yet built.
+     */
+    void warm(const std::string & decoder);
+
+    /** Seconds a worker keeps a low-memory synthesizer's stages after a request (--linger); 0 frees them after each. */
+    double linger() const { return linger_; }
+    void set_linger(double seconds) { linger_ = seconds; }
+    bool holding() const { return holds_ > 0; }
+
     struct Result {
         std::vector<float> samples;
         int frames = 0;
@@ -161,10 +194,15 @@ private:
     /** The decoder `name`, built where this synthesizer does not hold it yet. */
     Codec & codec(const std::string & name);
 
+    /** Whether a stage is freed once its part of a request is done: low memory with no Hold. */
+    bool frees() const { return low_memory_ && holds_ == 0; }
+
     const Gguf & m_;
     const Kernels & k_;
     const Kernels dit_k_, codec_k_;
     bool low_memory_ = false;
+    int holds_ = 0;
+    double linger_ = 0;
     TextEncoder text_;
     mutable std::optional<LatentEncoder> speaker_;
     std::optional<LatentEncoder> prefix_;

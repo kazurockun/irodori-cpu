@@ -8,11 +8,14 @@
 #include "worker.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -23,6 +26,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include "error.h"
 #include "json.h"
@@ -49,6 +55,12 @@ void write_line(const std::string & line) {
 namespace {
 
 constexpr size_t kChunkSamples = 48000;
+
+std::string number_json(double v) {
+    char s[32];
+    std::snprintf(s, sizeof s, "%g", v);
+    return s;
+}
 
 std::vector<int16_t> pcm16(const float * samples, size_t n) {
     std::vector<int16_t> out(n);
@@ -115,7 +127,9 @@ void speak(Synthesizer & synth, const Job & job) {
  */
 class Lanes {
 public:
-    Lanes(Synthesizer & base, int lanes, int threads) {
+    Lanes(Synthesizer & base, int lanes, int threads)
+        : lingers_(base.low_memory() && base.linger() > 0),
+          linger_(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(base.linger()))) {
         for (int i = 0; i < lanes; i++) {
             synths_.push_back(i == 0 ? nullptr : std::make_unique<Synthesizer>(base));
             Synthesizer & synth = i == 0 ? base : *synths_.back();
@@ -144,18 +158,34 @@ public:
 private:
     void run(Synthesizer & synth, ThreadGroup & group) {
         ThreadGroup::Use use(group);
+        // The lane's Hold (--linger): taken by a request, and ended on this thread, whose group frees the threads'
+        // scratch, once no request has come to the lane for that long.
+        std::optional<Synthesizer::Hold> lingering;
         for (;;) {
             Job job;
             {
                 std::unique_lock<std::mutex> lock(m_);
-                ready_.wait(lock, [&] { return closed_ || !jobs_.empty(); });
+                const auto has = [&] { return closed_ || !jobs_.empty(); };
+                if (lingering) {
+                    if (!ready_.wait_for(lock, linger_, has)) {
+                        lock.unlock();
+                        lingering.reset();
+                        continue;
+                    }
+                } else {
+                    ready_.wait(lock, has);
+                }
                 if (jobs_.empty()) return;
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
             }
+            if (lingers_ && !lingering) lingering.emplace(synth);
             speak(synth, job);
         }
     }
+
+    const bool lingers_;
+    const std::chrono::steady_clock::duration linger_;
 
     std::vector<std::unique_ptr<Synthesizer>> synths_;
     std::vector<std::unique_ptr<ThreadGroup>> groups_;
@@ -164,6 +194,69 @@ private:
     std::condition_variable ready_;
     std::deque<Job> jobs_;
     bool closed_ = false;
+};
+
+/**
+ * stdin's lines, read in blocks so that poll() sees all that is not yet taken: a line already read never waits for a
+ * timeout, as one in getline()'s buffer would. A line is given without its '\n', the last one without it too.
+ */
+class Lines {
+public:
+    /**
+     * The next line, or false at the end of stdin. With `wait`, `idle` is called once that long passes without a
+     * whole line, and the wait goes on without a limit.
+     */
+    bool next(std::string & line, std::optional<std::chrono::steady_clock::duration> wait, const std::function<void()> & idle) {
+        line.clear();
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        if (wait) deadline = std::chrono::steady_clock::now() + *wait;
+        for (;;) {
+            const size_t end = pending_.find('\n', scanned_);
+            if (end != std::string::npos) {
+                line.assign(pending_, 0, end);
+                pending_.erase(0, end + 1);
+                scanned_ = 0;
+                return true;
+            }
+            scanned_ = pending_.size();
+            if (eof_) {
+                if (pending_.empty()) return false;
+                line.swap(pending_);
+                pending_.clear();
+                scanned_ = 0;
+                return true;
+            }
+            int timeout = -1;
+            if (deadline) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now()).count();
+                timeout = (int) std::min<long long>(std::max<long long>(left, 0), INT_MAX);
+            }
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            const int ready = poll(&input, 1, timeout);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("cannot wait for a request on stdin");
+            }
+            if (ready == 0) {
+                deadline.reset();
+                if (idle) idle();
+                continue;
+            }
+            char bytes[65536];
+            const ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                throw std::runtime_error("cannot read a request from stdin");
+            }
+            if (n == 0) eof_ = true;
+            else pending_.append(bytes, (size_t) n);
+        }
+    }
+
+private:
+    std::string pending_;
+    size_t scanned_ = 0;  // of pending_, the bytes known to hold no '\n'
+    bool eof_ = false;
 };
 
 /** The chunks of a request that has not had its synthesize, the speech it continues. */
@@ -239,7 +332,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
     const std::string information = ",\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(info_name(model, synth)) +
                                     ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "],\"low_memory\":" +
-                                    (synth.low_memory() ? "true" : "false") + ",\"precision\":" + json_string(precisions_name(o.precision)) +
+                                    (synth.low_memory() ? "true" : "false") + ",\"linger\":" + number_json(o.linger) + ",\"precision\":" + json_string(precisions_name(o.precision)) +
                                     ",\"parallel\":" + std::to_string(o.parallel) + ",\"options\":" + options.json() + "}";
     // With --parallel 1 the reading thread speaks each request itself, as before there were lanes.
     std::optional<Lanes> lanes;
@@ -250,7 +343,14 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     // to their synthesize, which frees the id, or a chunk 0, which starts a new request under it.
     std::map<std::string, Collecting> collecting;
     std::set<std::string> dropping;
-    for (std::string line; std::getline(std::cin, line);) {
+    // With --linger and --parallel 1 the worker holds the stages a low-memory synthesizer builds from its first request,
+    // or a warm, until no line has come for that long; the lanes of --parallel each hold their own.
+    const bool lingers = synth.low_memory() && o.linger > 0 && !lanes;
+    const auto linger = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(o.linger));
+    std::optional<Synthesizer::Hold> lingering;
+    Lines lines;
+    std::string line;
+    while (lines.next(line, lingering ? std::optional<std::chrono::steady_clock::duration>(linger) : std::nullopt, [&] { lingering.reset(); })) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::string id;
         bool named = true;  // whether an error names the request, which a line under an id in flight does not
@@ -307,7 +407,29 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                 write_line("{\"type\":\"end\",\"id\":" + json_string(id) + information + "}");
                 continue;
             }
-            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, info and cancel", "type");
+            if (kind == "warm") {
+                // The stages the next synthesize needs, built ahead of its text: with --low-memory the duration
+                // predictor, the DiT and the decoder named (codec_decoder, or the worker's default), kept for --linger
+                // seconds; resident, the distilled decoder named, if not yet built.
+                if (lanes) throw RequestError("unsupported", "warm builds the stages of the worker's one synthesis; run the worker with --parallel 1", "type");
+                if (synth.low_memory() && !lingers) {
+                    throw RequestError("invalid_argument", "with --low-memory the stages a warm builds would be kept until the next request alone; give --linger", "type");
+                }
+                Values values = defaults;
+                for (const auto & [key, value] : request) {
+                    if (key == "codec_decoder") values[key] = value;
+                    else if (key != "type" && key != "id") throw RequestError("invalid_argument", "warm takes codec_decoder alone besides type and id", key);
+                }
+                const Request r = options.request("", values, 0);
+                if (lingers && !lingering) lingering.emplace(synth);
+                const auto t0 = std::chrono::steady_clock::now();
+                synth.warm(r.decoder);
+                char took[48];
+                std::snprintf(took, sizeof took, ",\"seconds\":%.3f", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                write_line("{\"type\":\"end\",\"id\":" + json_string(id) + took + "}");
+                continue;
+            }
+            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, warm, info and cancel", "type");
             // A synthesize ends the chunks under its id: the speech it continues, or a refused request's, which it frees.
             if (dropping.erase(id)) continue;
             std::optional<Collecting> chunks;
@@ -352,8 +474,12 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                 r.preceding = std::move(preceding);
             }
             Job job{id, std::move(r), &found->second, found->first == "none"};
-            if (lanes) lanes->push(std::move(job));
-            else speak(synth, job);
+            if (lanes) {
+                lanes->push(std::move(job));
+            } else {
+                if (lingers && !lingering) lingering.emplace(synth);
+                speak(synth, job);
+            }
         } catch (const RequestError & e) {
             write_line(error_line(named ? id : "", e.code, e.option, e.what()));
         } catch (const std::exception & e) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <stdexcept>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -122,6 +123,7 @@ Synthesizer::Synthesizer(const Synthesizer & base)
       style_max_tokens_(base.style_max_tokens_), speaker_dim_(base.speaker_dim_), latent_dim_(base.latent_dim_), tags_(base.tags_),
       continues_(base.continues_), prefix_max_frames_(base.prefix_max_frames_), clip_frames_(base.clip_frames_),
       decode_frames_(base.decode_frames_), prefix_lufs_(base.prefix_lufs_) {
+    linger_ = base.linger_;
     if (dit_) sampler_.emplace(*dit_, m_);
 }
 
@@ -131,6 +133,47 @@ void Synthesizer::release_speaker_encoder() {
         if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
         trim_memory();
     }
+}
+
+Synthesizer::Hold::Hold(Synthesizer & s) : s_(s) { s_.holds_++; }
+
+Synthesizer::Hold::~Hold() {
+    if (--s_.holds_ > 0 || !s_.low_memory_) return;
+    try {
+        s_.release_stages();
+    } catch (...) {
+        // A destructor does not throw; what was not freed is freed by the next request that ends without a Hold.
+    }
+}
+
+void Synthesizer::release_stages() {
+    if (!low_memory_) return;
+    duration_.reset();
+    prefix_.reset();
+    encoder_.reset();
+    sampler_.reset();
+    dit_.reset();
+    // Each decoder frees its buffers and every thread's chunk buffers and scratch.
+    if (codec_) codec_->release_buffers();
+    for (auto & entry : distilled_) entry.second.release_buffers();
+    codec_.reset();
+    distilled_.clear();
+    if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
+    trim_memory();
+}
+
+void Synthesizer::warm(const std::string & decoder) {
+    if (std::find(decoders_.begin(), decoders_.end(), decoder) == decoders_.end()) {
+        throw RequestError("invalid_argument", "the file holds no decoder " + decoder, "codec_decoder");
+    }
+    if (low_memory_) {
+        if (!duration_) duration_.emplace(m_, k_);
+        if (!dit_) {
+            dit_.emplace(m_, dit_k_);
+            sampler_.emplace(*dit_, m_);
+        }
+    }
+    codec(decoder);
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
@@ -242,6 +285,20 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
                                                        {reference, !caption.empty(), !style.empty(), untagged.has_value()})
                                        : Guidance{};
 
+    // A request that throws after building a stage frees what it built, as one that ends does: an out_of_range
+    // length after the duration predictor, or a failure in the DiT or the codec, left them packed until the next.
+    struct Unwind {
+        Synthesizer & s;
+        const int exceptions = std::uncaught_exceptions();
+        ~Unwind() {
+            if (std::uncaught_exceptions() <= exceptions || !s.frees()) return;
+            try {
+                s.release_stages();
+            } catch (...) {
+            }
+        }
+    } unwind{*this};
+
     Result out;
     auto t0 = std::chrono::steady_clock::now();
     std::optional<StageScope> scope(std::in_place, out.stages, Stage::Text);
@@ -313,7 +370,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
         }
     }
     const Length length = duration_->length(r.length, predicted, continuation);
-    if (low_memory_) {
+    if (frees()) {
         duration_.reset();
         trim_memory();
     }
@@ -345,7 +402,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             c.prefix_patch = prefix_->patch_size();
         }
         c.target_start = kept;
-        if (low_memory_) {
+        if (frees()) {
             prefix_.reset();
             encoder_.reset();
             if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
@@ -375,7 +432,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Sampling);
     x = sampler_->sample(prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0, r.cancelled);
-    if (low_memory_) {
+    if (frees()) {
         sampler_.reset();
         dit_.reset();
         if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
@@ -411,7 +468,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     }
     out.samples = codec.decode(x, nullptr, emit, r.cancelled);
     if (skip > 0) out.samples.erase(out.samples.begin(), out.samples.begin() + (std::ptrdiff_t) std::min<int64_t>(skip, (int64_t) out.samples.size()));
-    if (low_memory_) {
+    if (frees()) {
         codec.release_buffers();
         codec_.reset();
         distilled_.clear();

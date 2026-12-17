@@ -17,6 +17,7 @@ struct CommandLine {
     int threads = 0;
     int parallel = 1;  // syntheses at once (--parallel), each on threads() / parallel threads
     bool low_memory = false;
+    double linger = 0;  // seconds a low-memory synthesizer keeps its stages after a request (--linger)
     Precisions precision{Precision::Int8, Precision::Int8, Precision::F32};
 
     http::Config http;

@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -90,6 +91,11 @@ CommandLine parse(int argc, char ** argv) {
         } else if (a == "--low-memory") {
             if (has_inline) throw std::runtime_error("--low-memory takes no value");
             o.low_memory = true;
+        } else if (a == "--linger") {
+            const std::string v = value();
+            char * end = nullptr;
+            o.linger = std::strtod(v.c_str(), &end);
+            if (v.empty() || *end || !(o.linger >= 0 && o.linger <= 86400)) throw std::runtime_error("--linger takes seconds from 0 to 86400");
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
         } else if (a == "--parallel" && std::string(argv[1]) != "say") {
@@ -118,6 +124,9 @@ CommandLine parse(int argc, char ** argv) {
         } else {
             throw std::runtime_error("unknown argument " + a);
         }
+    }
+    if (o.linger > 0 && !o.low_memory) {
+        throw std::runtime_error("--linger keeps the stages that --low-memory builds for each request; give --low-memory too, or leave out --linger");
     }
     return o;
 }
@@ -150,7 +159,8 @@ std::string command_line_json() {
            "{\"name\":\"precision\",\"type\":\"string\",\"default\":" + json_string(precisions_name(run)) + ",\"choices\":" + all +
            ",\"parts\":[" + part("dit", run.dit, all) + "," + part("codec", run.codec, all) + "," +
            part("attention", run.attention, "[\"f32\",\"bf16\"]") + "]}," +
-           "{\"name\":\"low_memory\",\"type\":\"bool\",\"default\":false},{\"name\":\"add_voice\",\"type\":\"string\"}]";
+           "{\"name\":\"low_memory\",\"type\":\"bool\",\"default\":false},{\"name\":\"linger\",\"type\":\"float\",\"default\":0,\"minimum\":0}," +
+           "{\"name\":\"add_voice\",\"type\":\"string\"}]";
 }
 
 int options_command(const CommandLine & o, const Options & options, const std::string & name) {
@@ -187,6 +197,7 @@ int options_command(const CommandLine & o, const Options & options, const std::s
                 "  --threads N                %d (%s)\n"
                 "  --precision P[,PART=P]...  %s; P is f32, bf16 or int8, a PART dit, codec or attention (f32 or bf16)\n"
                 "  --low-memory               builds each stage when it runs and frees it after\n"
+                "  --linger SECONDS           with --low-memory, keeps the stages built for that long after a request\n"
                 "  --add-voice NAME=FILE      a voice file the worker and serve take by NAME\n",
                 threads(), threads_reason().c_str(), precisions_name(run).c_str());
     return 0;
@@ -246,6 +257,7 @@ int serve(int argc, char ** argv) {
             return options_command(o, Options(model, synth), info_name(model, synth));
         }
         Synthesizer synth(model, kernels, o.precision, o.low_memory);
+        synth.set_linger(o.linger);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {
