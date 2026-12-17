@@ -175,6 +175,9 @@ void Synthesizer::warm(const std::string & decoder) {
             dit_.emplace(m_, dit_k_, modulations_.get());
             sampler_.emplace(*dit_, m_);
         }
+        // The times of the model's own schedule (PDD's or MeanFlow's default steps), before the decoder: packed in the
+        // first request instead, the AdaLN weights cost it 0.1 s on Muse and lay beside the decoder at the peak.
+        if (modulations_) dit_->prepare_modulations(sampler_->schedule(sampler_config_.default_steps));
     }
     codec(decoder);
 }

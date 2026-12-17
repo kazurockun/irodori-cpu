@@ -108,6 +108,13 @@ public:
     /** Frees the weights packed for the modulations of a DiT with a cache; they are packed again on a time it lacks. */
     void release_modulation() { if (cache_) mod_.reset(); }
 
+    /**
+     * The modulations of each step of the schedule `times` (steps + 1 times, as Sampler::schedule gives them), made now
+     * and kept, the weights that made them then freed where the DiT has a cache: a worker's warm, so that the request
+     * after it packs no AdaLN weights beside the decoder it holds.
+     */
+    void prepare_modulations(const std::vector<float> & times);
+
     int64_t dim() const { return dim_; }
 
 private:

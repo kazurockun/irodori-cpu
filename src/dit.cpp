@@ -120,6 +120,11 @@ void Dit::add_modulation(Linears & linears) const {
     }
 }
 
+void Dit::prepare_modulations(const std::vector<float> & times) {
+    for (size_t i = 0; i + 1 < times.size(); i++) modulation(times[i], times[i] - times[i + 1]);
+    release_modulation();
+}
+
 const Linears & Dit::modulation_linears() const {
     if (!cache_) return linears_;
     if (!mod_) add_modulation(mod_.emplace(m_, k_, Linears::Use::EachStep));
