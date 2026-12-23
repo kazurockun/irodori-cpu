@@ -15,6 +15,7 @@ namespace irodori {
 
 enum class Flow { Rf, MeanFlow, Pdd };
 Flow flow_of(const Gguf & model);
+Tensor pdd_head(Tensor tensor, int steps, int i);
 
 /**
  * What a sentence's DiT attends to besides the latent, rows of states: the text [T, 512]; v5's text without its tags,
@@ -78,7 +79,7 @@ public:
      * linears() then gives them all back. The caller must not use `adopt` beside it.
      */
     Dit(const Gguf & model, const Kernels & kernels, Modulations * cache = nullptr, bool lazy_conditions = false,
-        Linears * adopt = nullptr);
+        Linears * adopt = nullptr, const std::shared_ptr<const WeightCache> & prepack = {});
 
     /** Its packed layers, for the idle budget to retain a subset of once the DiT itself goes. */
     Linears & linears() { return linears_; }
@@ -133,6 +134,15 @@ public:
      * after it packs no AdaLN weights beside the decoder it holds.
      */
     void prepare_modulations(const std::vector<float> & times);
+
+    /** Drops the condition projections (text/speaker/caption/style K/V weights) prepare() alone uses, so they
+     * do not sit beside the sampling buffers; a later prepare() packs them again. PCM is unchanged. */
+    void release_condition_projections();
+
+    /** Fills `cache` with the schedule's modulations using only the AdaLN weights, before any DiT exists:
+     * the first request then never packs them beside the DiT (the warmup VmHWM spike). */
+    static void precompute_modulations(const Gguf & model, const Kernels & kernels, Modulations & cache,
+                                       const std::vector<float> & times);
 
     int64_t dim() const { return dim_; }
 

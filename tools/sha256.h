@@ -15,7 +15,7 @@ public:
     std::string hex();
 
 private:
-    void block(const uint8_t * p);
+    void blocks(const uint8_t * p, size_t n);
 
     uint32_t state_[8];
     uint8_t buffer_[64];

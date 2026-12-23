@@ -64,6 +64,10 @@ public:
     /** Has a fault in the tensor read only its own pages from the file, for a tensor read a few rows at a time. */
     void read_rows_only(const Tensor & t) const;
 
+    // Hash the same mapping as the tensors, even if the file at path_ was replaced.
+    const uint8_t * file_data() const { return static_cast<const uint8_t *>(map_); }
+    size_t file_size() const { return size_; }
+
     const std::map<std::string, Tensor> & tensors() const { return tensors_; }
     const std::map<std::string, Value> & values() const { return values_; }
 

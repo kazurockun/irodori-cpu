@@ -8,18 +8,36 @@
 
 #include "gguf.h"
 #include "kernels.h"
+#include "weight-cache.h"
 
 namespace irodori {
+
 
 /** A model's linear layers, each packed once for the kernels at their precision and applied to rows of activations. */
 class Linears {
 public:
     enum class Use { Once, EachStep };
 
-    Linears(const Gguf & model, const Kernels & kernels, Use use)
-        : m_(model), k_(kernels), use_(use), packed_(std::make_shared<Shared>()) {}
+    Linears(const Gguf & model, const Kernels & kernels, Use use, const std::shared_ptr<const WeightCache> & cache = {})
+        : m_(model), k_(kernels), use_(use), cache_(cache), packed_(std::make_shared<Shared>()) {
+        packed_->model = &model;
+    }
 
-    /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
+    const std::shared_ptr<const WeightCache> & cache() const { return cache_; }
+
+    /**
+     * With --transpose-on-use (transpose_on_use()) and a set that takes them (Kernels::transposes_q8), the Q8_0
+     * layers of Use::Once added after this are left in the file's blocks rather than packed, and their file pages are
+     * released when the last copy of these layers is dropped (or a layer erased) instead of when it is packed. For the
+     * layers a low-memory stage builds for each request and drops after: the text, caption and style encoders' and the
+     * duration predictor's. Otherwise nothing changes.
+     */
+    void read_q8_in_place() { in_place_q8_ = use_ == Use::Once && transpose_on_use() && k_.transposes_q8; }
+
+    /**
+     * The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. It is there once
+     * it is whole: an add() that throws leaves no layer of the name, or the one it would have replaced.
+     */
     void add(const std::string & weight, const std::string & bias = "");
     void add(const Tensor & weight, const Tensor * bias);
 
@@ -51,7 +69,7 @@ public:
     int64_t total_bytes() const;
     std::vector<std::string> names() const;
     /** Drops a packed layer (the idle budget's eviction); a later ensure() packs it again. Not on a shared copy. */
-    void erase(const std::string & weight) { packed_->layers.erase(weight); }
+    void erase(const std::string & weight);
 
 private:
     struct Layer {
@@ -66,12 +84,18 @@ private:
     struct Shared {
         std::map<std::string, Layer> layers;
         std::map<std::string, std::vector<float>> norms;
+        const Gguf * model = nullptr;
+        // Releases the file pages of the layers left in the file's blocks (Packed::file_q8), as add() releases a
+        // packed layer's once it is packed.
+        ~Shared();
     };
 
     const Gguf & m_;
     const Kernels & k_;
     Use use_;
+    std::shared_ptr<const WeightCache> cache_;
     std::shared_ptr<Shared> packed_;
+    bool in_place_q8_ = false;
 };
 
 std::vector<float> to_f32(const Tensor & t);

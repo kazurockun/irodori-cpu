@@ -186,42 +186,47 @@ template <class O> struct Fft {
  * H = sum over taps of W_tap e^{2 pi i tap bin / 32}. A complex bin's product takes two rows for each block, [Ur, -Ui]
  * and [Ui, Ur], which give Yr and Yi.
  */
-inline std::vector<std::vector<float>> weights(const Source & w) {
-    const int64_t c = w.in, n = kWidth * c * c;
-    std::vector<float> taps((size_t) n);
-    for (int64_t k = 0; k < n; k++) {
+inline void unpack_taps_range(const Source & w, int64_t from, int64_t to, float * dst) {
+    for (int64_t k = from; k < to; k++) {
         if (w.type == DType::F32) {
-            taps[(size_t) k] = static_cast<const float *>(w.data)[k];
+            dst[(size_t) k] = static_cast<const float *>(w.data)[k];
         } else if (w.type == DType::F16) {
-            taps[(size_t) k] = f16_to_f32(static_cast<const uint16_t *>(w.data)[k]);
+            dst[(size_t) k] = f16_to_f32(static_cast<const uint16_t *>(w.data)[k]);
         } else {
             const Q8Block & b = static_cast<const Q8Block *>(w.data)[k / kQ8Block];
-            taps[(size_t) k] = f16_to_f32(b.d) * b.q[k % kQ8Block];
+            dst[(size_t) k] = f16_to_f32(b.d) * b.q[k % kQ8Block];
         }
     }
-    std::vector<std::vector<float>> bins(kBins);
-    for (int b = 0; b < kBins; b++) {
-        const int64_t in = is_real(b) ? c : 2 * c;
-        const double scale = is_real(b) ? 1.0 / kSize : 0.5 / kSize;
-        float cr[kWidth], ci[kWidth];
+}
+
+inline void bin_weights(const float * taps, int64_t c, int b, std::vector<float> & m) {
+    const int64_t in = is_real(b) ? c : 2 * c;
+    const double scale = is_real(b) ? 1.0 / kSize : 0.5 / kSize;
+    float cr[kWidth], ci[kWidth];
+    for (int tap = 0; tap < kWidth; tap++) {
+        cr[tap] = (float) (std::cos(2 * M_PI * tap * b / kSize) * scale);
+        ci[tap] = (float) (std::sin(2 * M_PI * tap * b / kSize) * scale);
+    }
+    m.assign((size_t) (c * in), 0.0f);
+    for (int64_t o = 0; o < c; o++) {
+        float * hr = &m[(size_t) (o * in)];
+        float * hi = is_real(b) ? nullptr : hr + c;
         for (int tap = 0; tap < kWidth; tap++) {
-            cr[tap] = (float) (std::cos(2 * M_PI * tap * b / kSize) * scale);
-            ci[tap] = (float) (std::sin(2 * M_PI * tap * b / kSize) * scale);
-        }
-        std::vector<float> & m = bins[(size_t) b];
-        m.assign((size_t) (c * in), 0.0f);
-        for (int64_t o = 0; o < c; o++) {
-            float * hr = &m[(size_t) (o * in)];
-            float * hi = is_real(b) ? nullptr : hr + c;
-            for (int tap = 0; tap < kWidth; tap++) {
-                const float * wt = &taps[(size_t) ((tap * c + o) * c)];
-                for (int64_t i = 0; i < c; i++) hr[i] += wt[i] * cr[tap];
-                if (hi) {
-                    for (int64_t i = 0; i < c; i++) hi[i] += wt[i] * ci[tap];
-                }
+            const float * wt = &taps[(size_t) ((tap * c + o) * c)];
+            for (int64_t i = 0; i < c; i++) hr[i] += wt[i] * cr[tap];
+            if (hi) {
+                for (int64_t i = 0; i < c; i++) hi[i] += wt[i] * ci[tap];
             }
         }
     }
+}
+
+inline std::vector<std::vector<float>> weights(const Source & w) {
+    const int64_t c = w.in, n = kWidth * c * c;
+    std::vector<float> taps((size_t) n);
+    unpack_taps_range(w, 0, n, taps.data());
+    std::vector<std::vector<float>> bins(kBins);
+    for (int b = 0; b < kBins; b++) bin_weights(taps.data(), c, b, bins[(size_t) b]);
     return bins;
 }
 

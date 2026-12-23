@@ -62,15 +62,20 @@ struct Source {
 struct Packed {
     Format format = Format::F32;
     int64_t in = 0, out = 0, k = 0;
-    const void * values = nullptr;  // into `store`, or into the file when the set reads it as it is
+    const void * values = nullptr;  // into store, a prepacked mapping, or the GGUF itself
     Pages<uint8_t> store;
     std::vector<float> scales;    // int8: a scale per output channel and tap
     std::vector<int32_t> sums;    // int8, AVX-512's layout: -128 times the sum of each such row's values
+    std::shared_ptr<const void> mapping;
+    size_t mapped_bytes = 0;  // page-rounded, charged until the layer is evicted
+    // Q8_0 left in the file's [out][in / 32] blocks, `values` the GGUF's own (--transpose-on-use): a set whose
+    // transposes_q8 is set transposes a tile's blocks into its panels as it multiplies them; nothing is stored.
+    bool file_q8 = false;
 };
 
-/** The bytes a Packed holds of its own (not the file's, where it reads the weight in place): the idle-budget account. */
+/** Owned storage and retained prepack pages (excluding in-place GGUF reads): the idle-budget account. */
 inline int64_t packed_bytes(const Packed & p) {
-    return (int64_t) p.store.get_deleter().bytes + (int64_t) (p.scales.size() + p.sums.size()) * 4;
+    return (int64_t) p.store.get_deleter().bytes + (int64_t) p.mapped_bytes + (int64_t) (p.scales.size() + p.sums.size()) * 4;
 }
 
 /** The snake activation, x + sin^2(alpha x) inv_alpha, alpha and inv_alpha per channel. */
@@ -203,6 +208,9 @@ struct Kernels {
 
     /** Which of attention and attention_bf16 the DiT runs (kernels_at()). */
     Precision attention_precision = Precision::F32;
+
+    /** Whether the products take a Q8_0 weight left in the file's blocks (Packed::file_q8); AVX-512's alone. */
+    bool transposes_q8 = false;
 };
 
 const Kernels & plain_kernels();
@@ -240,6 +248,21 @@ Kernels kernels_from_env(const char ** why = nullptr);
 
 void set_threads(int n);
 int threads();
+
+/**
+ * --transpose-on-use: the low-memory text, caption and style encoders and duration predictor leave their Q8_0 weights
+ * in the file's blocks, on a set that transposes them as it multiplies (Kernels::transposes_q8), instead of packing
+ * them for each request. Off by default; set once before the synthesizers are made.
+ */
+void set_transpose_on_use(bool on);
+bool transpose_on_use();
+
+/** --release-condition-projections and --precompute-modulations, off by default, for low memory: drop the condition projections after prepare(),
+ * and compute the modulation cache before the DiT is built. Set once before the synthesizers are made. */
+void set_release_condition_projections(bool on);
+bool release_condition_projections();
+void set_precompute_modulations(bool on);
+bool precompute_modulations();
 
 /** How threads() was set: --threads, or what default_threads() found (src/cores.h). */
 std::string threads_reason();

@@ -163,7 +163,11 @@ const Linears & TextEncoder::linears(Condition c) const {
     // own file pages as it is packed. Packed at load, the worker peaked at 4.10 GiB on v5-Small-MF; packed so, 3.19
     // GiB, and 3.22 GiB on v5-Small with captions (2026-12-11).
     std::lock_guard<std::mutex> lock(captions_->packing);
-    if (!captions_->linears) add(captions_->linears.emplace(m_, k_, Linears::Use::Once), Condition::Caption);
+    if (!captions_->linears) {
+        Linears whole(m_, k_, Linears::Use::Once);
+        add(whole, Condition::Caption);
+        captions_->linears.emplace(std::move(whole));
+    }
     return *captions_->linears;
 }
 
@@ -210,6 +214,16 @@ void TextEncoder::rms_scaled(std::vector<float> & x, int64_t rows, const std::ve
     for (int64_t i = 0; i < rows * n; i++) x[(size_t) i] *= w[(size_t) (i % n)];
 }
 
+Tokenizer::Encoded TextEncoder::ids_and_spans(const std::string & text, int64_t most, const std::string & what,
+                                              const char * option) const {
+    Tokenizer::Encoded out = tokenizer_.encode_spans(text);
+    if ((int64_t) out.ids.size() > most) {
+        throw RequestError("out_of_range", what + " is " + std::to_string(out.ids.size()) + " tokens long and Irodori-TTS takes at most " +
+                                               std::to_string(most), option);
+    }
+    return out;
+}
+
 std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Condition condition, const Hidden & hidden) const {
     if (!has_[(int) condition]) throw std::logic_error("the model has no encoder of this condition");
     const int64_t n = (int64_t) ids.size(), head_dim = hidden_ / heads_;
@@ -250,6 +264,8 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
         std::unique_ptr<Linears> streamed;
         if (streaming_) {
             streamed = std::make_unique<Linears>(m_, k_, Linears::Use::Once);
+            // --transpose-on-use: the layer's Q8_0 weights read in the file's blocks, released as `streamed` drops.
+            streamed->read_q8_in_place();
             add_layer(*streamed, condition, l);
         }
         const Linears & layers = streaming_ ? *streamed : *resident;
@@ -281,6 +297,7 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
     std::unique_ptr<Linears> streamed_proj;
     if (streaming_) {
         streamed_proj = std::make_unique<Linears>(m_, k_, Linears::Use::Once);
+        streamed_proj->read_q8_in_place();
         add_projector(*streamed_proj, condition);
     }
     const Linears & proj_layers = streaming_ ? *streamed_proj : *resident;

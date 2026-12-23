@@ -63,12 +63,24 @@ Tokenizer::Tokenizer(const Gguf & m)
     }
 }
 
-std::vector<int32_t> Tokenizer::encode(const std::string & text) const {
+std::vector<int32_t> Tokenizer::encode(const std::string & text) const { return run(text, nullptr); }
+
+Tokenizer::Encoded Tokenizer::encode_spans(const std::string & text) const {
+    Encoded out;
+    out.ids = run(text, &out.spans);
+    return out;
+}
+
+std::vector<int32_t> Tokenizer::run(const std::string & text, Spans * spans) const {
     std::vector<int32_t> ids = {bos_};
+    if (spans) *spans = {{0, 0}};
     std::string piece;
+    // With spans, each byte of `piece` and the byte range of `text` it came from (a space becomes the 3-byte "▁").
+    Spans origins;
     auto flush = [&] {
-        if (!piece.empty()) encode_piece(piece, ids);
+        if (!piece.empty()) encode_piece(piece, origins, ids, spans);
         piece.clear();
+        origins.clear();
     };
     for (size_t i = 0; i < text.size();) {
         // The leftmost and then longest added token, matched on the text before anything else.
@@ -80,19 +92,23 @@ std::vector<int32_t> Tokenizer::encode(const std::string & text) const {
         if (added >= 0) {
             flush();
             ids.push_back(added);
+            if (spans) spans->push_back({i, i + tokens_[(size_t) added].size()});
             i += tokens_[(size_t) added].size();
         } else if (text[i] == ' ') {
             piece += "\xE2\x96\x81";
+            if (spans) origins.insert(origins.end(), 3, {i, i + 1});
             i++;
         } else {
-            piece += text[i++];
+            piece += text[i];
+            if (spans) origins.push_back({i, i + 1});
+            i++;
         }
     }
     flush();
     return ids;
 }
 
-void Tokenizer::encode_piece(const std::string & s, std::vector<int32_t> & ids) const {
+void Tokenizer::encode_piece(const std::string & s, const Spans & origins, std::vector<int32_t> & ids, Spans * spans) const {
     const size_t n = s.size();
     std::vector<PathEnd> best(n + 1);
     best[0].start = 0;
@@ -116,28 +132,34 @@ void Tokenizer::encode_piece(const std::string & s, std::vector<int32_t> & ids) 
         start += char_length;
     }
     // Back from the end; consecutive unknown characters fuse into one piece, which is then spelled in bytes.
-    std::vector<std::pair<std::string, int32_t>> pieces;
+    struct Piece {
+        std::string text;
+        int32_t id;
+        size_t begin, end;  // in `s`
+    };
+    std::vector<Piece> pieces;
     for (size_t end = n; end > 0;) {
         const PathEnd & p = best[end];
         const std::string text = s.substr((size_t) p.start, end - (size_t) p.start);
-        if (p.id == unknown_ && !pieces.empty() && pieces.back().second == unknown_) {
-            pieces.back().first = text + pieces.back().first;
+        if (p.id == unknown_ && !pieces.empty() && pieces.back().id == unknown_) {
+            pieces.back().text = text + pieces.back().text;
+            pieces.back().begin = (size_t) p.start;
         } else {
-            pieces.push_back({text, p.id});
+            pieces.push_back({text, p.id, (size_t) p.start, end});
         }
         end = (size_t) p.start;
     }
     for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) {
-        if (it->second != unknown_) {
-            ids.push_back(it->second);
-            continue;
-        }
-        const auto known = ids_.find(it->first);
-        if (known != ids_.end()) {
+        const size_t before = ids.size();
+        if (it->id != unknown_) {
+            ids.push_back(it->id);
+        } else if (const auto known = ids_.find(it->text); known != ids_.end()) {
             ids.push_back(known->second);
-            continue;
+        } else {
+            for (unsigned char b : it->text) ids.push_back(bytes_[b]);
         }
-        for (unsigned char b : it->first) ids.push_back(bytes_[b]);
+        // The bytes an unknown run is spelled in share the run's span.
+        if (spans) spans->insert(spans->end(), ids.size() - before, {origins[it->begin].first, origins[it->end - 1].second});
     }
 }
 

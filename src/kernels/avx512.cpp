@@ -346,13 +346,16 @@ Result bind(Args... args) {
 
 template <const Products & P>
 Kernels family(const char * name, decltype(Kernels::attention_bf16) bf16) {
-    return {name, Precision::F32, P.int8_cols == kCols ? pack_amx : pack,
-            bind<P, &Products::conv1d>, bind<P, &Products::conv1d_spectral>,
-            bind<P, &Products::linear_group>, bind<P, &Products::conv_transpose>, snake,
-            bind<P, &Products::snake_conv1d>, bind<P, &Products::snake_conv_transpose>,
-            bind<P, &Products::upsample>,
-            bind<P, &Products::residual_units>, attention, swiglu, sigmoid_gate, tanh_op, rms_norm_modulate,
-            qk_norm_rope, add_gated, release_scratch, bf16};
+    Kernels k{name, Precision::F32, P.int8_cols == kCols ? pack_amx : pack,
+              bind<P, &Products::conv1d>, bind<P, &Products::conv1d_spectral>,
+              bind<P, &Products::linear_group>, bind<P, &Products::conv_transpose>, snake,
+              bind<P, &Products::snake_conv1d>, bind<P, &Products::snake_conv_transpose>,
+              bind<P, &Products::upsample>,
+              bind<P, &Products::residual_units>, attention, swiglu, sigmoid_gate, tanh_op, rms_norm_modulate,
+              qk_norm_rope, add_gated, release_scratch, bf16};
+    // Products::run_rows transposes a Q8_0 tile left in the file's blocks (Packed::file_q8) as it multiplies it.
+    k.transposes_q8 = true;
+    return k;
 }
 
 constexpr Products native{run_vnni, run_bf16}, skx{run_skx_int8, run_skx_bf16}, vnni{run_vnni, run_skx_bf16};

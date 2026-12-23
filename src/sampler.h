@@ -76,6 +76,7 @@ public:
 
     /** The times the sampler visits, steps + 1 of them, rounded to float32. */
     std::vector<float> schedule(int steps, float sway = 0) const;
+    static std::vector<float> schedule(const SamplerConfig & cfg, int steps, float sway = 0);
 
     /**
      * The branches of step `step`, at time t, the one with every condition first, and the scale of the guidance against

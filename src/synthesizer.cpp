@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
-#include <exception>
 #include <stdexcept>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -30,6 +30,17 @@ void trim_memory() {
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+/** FNV-1a of the voice's condition and its tokens: tells the voices of what is kept between requests apart. */
+uint64_t hash_of(const Voice & voice) {
+    uint64_t hash = 1469598103934665603ull;
+    const auto * bytes = reinterpret_cast<const uint8_t *>(voice.speaker.data());
+    for (size_t i = 0; i < voice.speaker.size() * sizeof(float); i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    return hash ^ (uint64_t) voice.tokens;
 }
 
 /** find_flattening_point(): the first frame from which the window is flat, or the number of frames when none is. */
@@ -77,9 +88,10 @@ void Synthesizer::ConditionCache::put(const std::string & key, CachedCondition v
     entries[key] = std::move(value);
 }
 
-Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, const Precisions & p, bool low_memory)
+Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, const Precisions & p, bool low_memory,
+                         const std::shared_ptr<const WeightCache> & prepack, bool parallel_pack)
     : m_(model), k_(kernels), dit_k_(kernels_at(kernels, p.dit, p.attention)), codec_k_(kernels_at(kernels, p.codec)),
-      low_memory_(low_memory), text_(model, kernels, low_memory) {
+      low_memory_(low_memory), parallel_pack_(parallel_pack), prepack_(low_memory ? prepack : nullptr), text_(model, kernels, low_memory) {
     decoders_ = codec_decoders(m_);
     sampler_config_ = read_sampler_config(m_);
     // PDD and MeanFlow step through the same few times every request; RF's depend on its steps and sway.
@@ -113,12 +125,13 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, const Prec
         duration_.emplace(model, kernels);
         dit_.emplace(model, dit_k_);
         sampler_.emplace(*dit_, model);
-        codec_.emplace(model, codec_k_);
+        codec_.emplace(model, codec_k_, kOwnDecoder, nullptr, parallel_pack_);
     }
 }
 
 Synthesizer::Synthesizer(const Synthesizer & base)
-    : m_(base.m_), k_(base.k_), dit_k_(base.dit_k_), codec_k_(base.codec_k_), low_memory_(base.low_memory_), text_(base.text_),
+    : m_(base.m_), k_(base.k_), dit_k_(base.dit_k_), codec_k_(base.codec_k_), low_memory_(base.low_memory_),
+      parallel_pack_(base.parallel_pack_), prepack_(base.prepack_), text_(base.text_),
       duration_(base.duration_), dit_(base.dit_), codec_(base.codec_), decoders_(base.decoders_),
       sampler_config_(base.sampler_config_), length_limits_(base.length_limits_), sample_rate_(base.sample_rate_),
       codec_hop_(base.codec_hop_), tail_(base.tail_),
@@ -142,11 +155,52 @@ void Synthesizer::release_speaker_encoder() {
 Synthesizer::Hold::Hold(Synthesizer & s) : s_(s) { s_.holds_++; }
 
 Synthesizer::Hold::~Hold() {
-    if (--s_.holds_ > 0 || !s_.low_memory_) return;
+    if (--s_.holds_ == 0) s_.settle();
+}
+
+void Synthesizer::settle() noexcept {
     try {
-        s_.release_stages();
+        release_stages();
     } catch (...) {
-        // A destructor does not throw; what was not freed is freed by the next request that ends without a Hold.
+        abandon();
+    }
+}
+
+void Synthesizer::abandon() noexcept {
+    if (!low_memory_) return;
+    try {
+        if (codec_) codec_->release_buffers();
+        for (auto & entry : distilled_) entry.second.release_buffers();
+    } catch (...) {
+        // The threads' chunk buffers stay for the next request to use or free; the decoders go all the same.
+    }
+    duration_.reset();
+    prefix_.reset();
+    encoder_.reset();
+    sampler_.reset();
+    dit_.reset();
+    dit_retained_.reset();
+    speaker_kv_.reset();
+    prepared_.reset();
+    if (modulations_) modulations_->clear();
+    for (ConditionCache * cache : {&caption_cache_, &style_cache_}) {
+        cache->entries.clear();
+        cache->order.clear();
+    }
+    codec_.reset();
+    distilled_.clear();
+}
+
+void Synthesizer::build_dit() {
+    if (dit_ && sampler_) return;
+    sampler_.reset();
+    dit_.reset();
+    try {
+        dit_.emplace(m_, dit_k_, modulations_.get(), low_memory_, dit_retained_ ? &*dit_retained_ : nullptr, prepack_);
+        sampler_.emplace(*dit_, m_);
+    } catch (...) {
+        dit_.reset();
+        throw;
     }
 }
 
@@ -175,12 +229,14 @@ void Synthesizer::warm(const std::string & decoder) {
     if (std::find(decoders_.begin(), decoders_.end(), decoder) == decoders_.end()) {
         throw RequestError("invalid_argument", "the file holds no decoder " + decoder, "codec_decoder");
     }
+    Ending ending(*this);
     if (low_memory_) {
         if (!duration_) duration_.emplace(m_, k_, true);
-        if (!dit_) {
-            dit_.emplace(m_, dit_k_, modulations_.get(), true, dit_retained_ ? &*dit_retained_ : nullptr);
-            sampler_.emplace(*dit_, m_);
+        if (precompute_modulations() && modulations_ && modulations_->empty()) {
+            Dit::precompute_modulations(m_, dit_k_, *modulations_,
+                                        Sampler::schedule(sampler_config_, sampler_config_.default_steps));
         }
+        build_dit();
         // The times of the model's own schedule (PDD's or MeanFlow's default steps), before the decoder: packed in the
         // first request instead, the AdaLN weights cost it 0.1 s on Muse and lay beside the decoder at the peak.
         if (modulations_) dit_->prepare_modulations(sampler_->schedule(sampler_config_.default_steps));
@@ -188,7 +244,8 @@ void Synthesizer::warm(const std::string & decoder) {
     codec(decoder);
     last_decoder_ = decoder;
     // A warm without a Hold builds up to the idle budget and trims to it; with a Hold the burst keeps it whole.
-    if (adaptive() && holds_ == 0) trim_to_budget();
+    // Plain low memory without a Hold keeps the stages for the next request, as the caller asked.
+    if (!adaptive()) ending.done();
 }
 
 
@@ -270,7 +327,10 @@ void Synthesizer::trim_dit_subset(int64_t remaining) {
                 worst_bytes = bytes;
             }
         }
-        if (worst.empty()) break;  // only norms left, which the next constructor copies out again
+        if (worst.empty()) {
+            dit_retained_.reset();  // even the norms exceed the remaining budget
+            break;
+        }
         dit_retained_->erase(worst);
     }
 }
@@ -297,14 +357,16 @@ void Synthesizer::trim_to_budget() {
         caption_cache_ = ConditionCache{};
         style_cache_ = ConditionCache{};
     }
+    if (prepared_ && !keep(prepared_->bytes())) prepared_.reset();
     // The last decoder outranks the DiT subset; any other built decoder goes.
     bool kept_decoder = false;
     const auto consider = [&](const std::string & name, Codec & codec) {
         const int64_t bytes = codec.weights_bytes();
+        // Before it may go: every thread's chunk buffers are the threads', not the decoder's, and would outlive it.
+        codec.release_buffers();
         if (name == last_decoder_) last_decoder_bytes_ = bytes;
         if (!kept_decoder && name == last_decoder_ && keep(bytes)) {
             kept_decoder = true;
-            codec.release_buffers();
             return true;
         }
         return false;
@@ -329,23 +391,18 @@ void Synthesizer::set_idle_budget(int mib) {
     if (mib == 0) {
         dit_retained_.reset();
         speaker_kv_.reset();
-        if (holds_ == 0) release_stages();
+        prepared_.reset();
+        if (holds_ == 0) settle();
         return;
     }
     // Lowering releases now, unless a burst holds the stages, whose end trims; raising packs nothing while idle.
-    if (holds_ == 0) trim_to_budget();
+    if (holds_ == 0) settle();
 }
 
-void Synthesizer::release_to_budget() {
-    if (!low_memory_) return;
-    if (adaptive()) {
-        trim_to_budget();
-    } else {
-        release_stages();
-    }
-}
+void Synthesizer::release_to_budget() { settle(); }
 
 void Synthesizer::release_all() {
+    prepared_.reset();
     if (!low_memory_) return;
     text_.release_embeddings();
     duration_.reset();
@@ -389,6 +446,7 @@ Synthesizer::IdleStatus Synthesizer::idle_status() const {
         add("dit_subset", dit_retained_->total_bytes());
     }
     if (duration_) add("duration", duration_->bytes());
+    if (prepared_) add("prepared_text", prepared_->bytes());
     return status;
 }
 
@@ -419,8 +477,8 @@ Voice Synthesizer::load_voice(const std::string & path) const {
 }
 
 Codec & Synthesizer::codec(const std::string & name) {
-    if (name != kOwnDecoder) return distilled_.try_emplace(name, m_, codec_k_, name).first->second;
-    if (!codec_) codec_.emplace(m_, codec_k_);
+    if (name != kOwnDecoder) return distilled_.try_emplace(name, m_, codec_k_, name, prepack_.get(), parallel_pack_).first->second;
+    if (!codec_) codec_.emplace(m_, codec_k_, name, prepack_.get(), parallel_pack_);
     return *codec_;
 }
 
@@ -442,6 +500,109 @@ std::vector<float> Synthesizer::encode_history(const Preceding & p, const std::f
     total = ((int64_t) audio.size() + codec_hop_ - 1) / codec_hop_;
     if (!encoder_) encoder_.emplace(m_, k_);
     return encoder_->encode(audio, last(total));
+}
+
+Synthesizer::PreparedKey Synthesizer::prepared_key(const std::string & normalized, const std::string & caption, const std::string & style,
+                                                   const Voice & voice, const LengthOptions & length) {
+    return {normalized, caption, style, hash_of(voice), voice.tokens, length.seconds, length.duration_scale, length.speed};
+}
+
+Synthesizer::Prediction Synthesizer::predict(const Request & r, const Voice & voice, Keep keep) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool reference = voice.tokens > 0;
+    if (r.preceding) throw RequestError("unsupported", "predict takes a text alone, not a continuation", "audio");
+    if (!r.original_text.empty()) {
+        throw RequestError("invalid_argument", "original_text is the text of the audio the speech continues, which predict does not take; leave it out", "audio");
+    }
+    const std::string caption = has_caption() ? caption_text(r.caption, caption_prefix_) : "";
+    if (caption.empty() && !caption_text(r.caption, "").empty()) {
+        throw RequestError("unsupported", "this model was not trained with voice captions; choose the voice with a reference, or leave out voice_caption",
+                           "voice_caption");
+    }
+    if (!caption.empty() && reference) {
+        throw RequestError("invalid_argument", "a voice caption describes the voice of a request without a reference; give voice none or leave out voice_caption",
+                           "voice_caption");
+    }
+    const std::string style = has_style() ? caption_text(r.style, style_prefix_) : "";
+    check_length_options(length_limits_, r.length, false);
+    const std::string normalized = normalize_text(r.text);
+    if (normalized.empty()) throw RequestError("invalid_argument", "the text is empty after normalization; give a text to speak", "text");
+
+    Ending ending(*this);
+    Prediction out;
+    out.normalized = normalized;
+    const Tokenizer::Encoded encoded = text_.ids_and_spans(normalized, text_.max_tokens(), "the text");
+    out.tokens = (int64_t) encoded.ids.size();
+    out.token_spans = encoded.spans;
+    std::vector<float> text = text_.encode(encoded.ids);
+    std::vector<float> caption_state, style_state;
+    int64_t caption_tokens = 0, style_tokens = 0;
+    if (!caption.empty()) {
+        if (const CachedCondition * cached = low_memory_ ? caption_cache_.find(caption) : nullptr) {
+            caption_state = cached->state;
+            caption_tokens = cached->tokens;
+        } else {
+            const std::vector<int32_t> ids_c = text_.ids(caption, caption_max_tokens_, "the voice caption", "voice_caption");
+            caption_state = text_.encode(ids_c, Condition::Caption);
+            caption_tokens = (int64_t) ids_c.size();
+            if (low_memory_) caption_cache_.put(caption, {caption_state, caption_tokens});
+        }
+    }
+    if (!style.empty()) {
+        if (const CachedCondition * cached = low_memory_ ? style_cache_.find(style) : nullptr) {
+            style_state = cached->state;
+            style_tokens = cached->tokens;
+        } else {
+            const std::vector<int32_t> ids_s = text_.ids(style, style_max_tokens_, "the style caption", "instructions");
+            style_state = text_.encode(ids_s, Condition::Style);
+            style_tokens = (int64_t) ids_s.size();
+            if (low_memory_) style_cache_.put(style, {style_state, style_tokens});
+        }
+    }
+    if (low_memory_) {
+        text_.release_embeddings();
+        trim_memory();
+    }
+    if (!duration_) duration_.emplace(m_, k_, low_memory_);
+    const float * summary = reference ? voice.speaker.data() : nullptr;
+    out.token_frames = duration_->token_frames(encoded.ids, text, summary, caption_state, style_state);
+    out.predicted_frames = Duration::sum(out.token_frames);
+    PreparedText prepared;
+    prepared.key = prepared_key(normalized, caption, style, voice, r.length);
+    prepared.ids = encoded.ids;
+    prepared.text = text;
+    prepared.caption = caption_state;
+    prepared.style = style_state;
+    prepared.caption_tokens = caption_tokens;
+    prepared.style_tokens = style_tokens;
+    prepared.predicted = out.predicted_frames;
+    try {
+        prepared.taken = duration_->length(r.length, out.predicted_frames, false);
+        out.frames = prepared.taken.frames;
+        out.seconds = (double) prepared.taken.samples / sample_rate_;
+    } catch (const RequestError & e) {
+        // A length past the longest is reported, not refused: the caller may split the text instead. synthesize()
+        // rethrows it whole.
+        const double scaled = std::nearbyint((double) std::expm1(std::log1p(std::max(out.predicted_frames, 0.0f))) *
+                                             (r.length.duration_scale / r.length.speed));
+        if (!(scaled >= shortest() && scaled <= (double) INT_MAX)) throw;
+        out.frames = (int) scaled;
+        out.seconds = scaled * codec_hop_ / sample_rate_;
+        prepared.refusal_code = e.code;
+        prepared.refusal_option = e.option;
+        prepared.refusal_message = e.what();
+    }
+    if (frees()) {
+        duration_.reset();
+        trim_memory();
+    }
+    prepared_ = std::move(prepared);
+    ending.done();
+    // The caches grew too: what the budget keeps is settled here, where no synthesis follows that would.
+    if (keep == Keep::ForLater && frees()) settle();
+    out.cache_bytes = prepared_ ? prepared_->bytes() : 0;
+    out.predict_seconds = seconds_since(t0);
+    return out;
 }
 
 Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, const Audio & send) {
@@ -501,29 +662,28 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
                                                        {reference, !caption.empty(), !style.empty(), untagged.has_value()})
                                        : Guidance{};
 
-    // A request that throws after building a stage frees what it built, as one that ends does: an out_of_range
-    // length after the duration predictor, or a failure in the DiT or the codec, left them packed until the next.
-    struct Unwind {
-        Synthesizer & s;
-        const int exceptions = std::uncaught_exceptions();
-        ~Unwind() {
-            if (std::uncaught_exceptions() <= exceptions || !s.frees()) return;
-            try {
-                s.release_stages();
-            } catch (...) {
-            }
-        }
-    } unwind{*this};
+    // A request that throws or is cancelled after building a stage frees what it built, as one that ends does: an
+    // out_of_range length after the duration predictor, or a failure in the DiT or the codec, left them packed until
+    // the next, and a client gone while sampling left the speaker's keys and values past the idle budget.
+    Ending ending(*this);
 
     Result out;
     auto t0 = std::chrono::steady_clock::now();
     std::optional<StageScope> scope(std::in_place, out.stages, Stage::Text);
-    const std::vector<int32_t> own = text_.ids(normalized, text_.max_tokens(), "the text");
+    // predict()'s cached preparation, where this request is the one it prepared: the text encode and the
+    // duration prediction are reused as they stand, so the audio is the same and only the work is skipped.
+    const bool prepared_hit = !continuation && prepared_ &&
+                              prepared_->key == prepared_key(normalized, caption, style, voice, r.length);
+    out.prepared_hit = prepared_hit;
+    if (prepared_hit && !prepared_->refusal_code.empty()) {
+        throw RequestError(prepared_->refusal_code, prepared_->refusal_message, prepared_->refusal_option);
+    }
+    const std::vector<int32_t> own = prepared_hit ? prepared_->ids : text_.ids(normalized, text_.max_tokens(), "the text");
     out.tokens = (int64_t) own.size();
     const std::vector<int32_t> ids =
         continuation ? text_.ids(conditioned, text_.max_tokens(), "the original text and the text together", "original_text") : own;
     Conditions c;
-    c.text = text_.encode(ids);
+    c.text = prepared_hit ? prepared_->text : text_.encode(ids);
     if (r.cancelled && r.cancelled()) return {};
     c.text_tokens = (int64_t) ids.size();
     // The original text alone, whose frames a continuation's length leaves out, and the text alone, whose frames it
@@ -542,7 +702,10 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
         c.untagged_tokens = (int64_t) u.size();
     }
     // A caption is tokenized as it is written, after <s>, as the runtime's caption tokenizer takes it.
-    if (!caption.empty()) {
+    if (!caption.empty() && prepared_hit) {
+        c.caption = prepared_->caption;
+        c.caption_tokens = prepared_->caption_tokens;
+    } else if (!caption.empty()) {
         if (const CachedCondition * cached = low_memory_ ? caption_cache_.find(caption) : nullptr) {
             c.caption = cached->state;
             c.caption_tokens = cached->tokens;
@@ -553,7 +716,10 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             if (low_memory_) caption_cache_.put(caption, {c.caption, c.caption_tokens});
         }
     }
-    if (!style.empty()) {
+    if (!style.empty() && prepared_hit) {
+        c.style = prepared_->style;
+        c.style_tokens = prepared_->style_tokens;
+    } else if (!style.empty()) {
         if (const CachedCondition * cached = low_memory_ ? style_cache_.find(style) : nullptr) {
             c.style = cached->state;
             c.style_tokens = cached->tokens;
@@ -571,10 +737,11 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     }
     c.speaker = voice.speaker;
     c.speaker_tokens = voice.tokens;
-    float predicted = 0;
+    float predicted = prepared_hit ? prepared_->predicted : 0;
+    out.predicted_frames = predicted;
     scope.emplace(out.stages, Stage::Duration);
-    if (!duration_) duration_.emplace(m_, k_, low_memory_);
-    if (!r.length.fixed()) {
+    if (!prepared_hit && !duration_) duration_.emplace(m_, k_, low_memory_);
+    if (!prepared_hit && !r.length.fixed()) {
         // The speaker's summary is its condition's first row, or the learned null speaker without a reference.
         const float * summary = reference ? voice.speaker.data() : nullptr;
         predicted = Duration::sum(duration_->token_frames(ids, c.text, summary, c.caption, c.style));
@@ -589,8 +756,9 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             predicted = std::max(joined, Duration::sum(duration_->token_frames(own, own_state, summary, c.caption, c.style)));
         }
     }
-    const Length length = duration_->length(r.length, predicted, continuation);
-    if (frees()) {
+    if (!prepared_hit) out.predicted_frames = predicted;
+    const Length length = prepared_hit ? prepared_->taken : duration_->length(r.length, predicted, continuation);
+    if (frees() && duration_) {
         duration_.reset();
         trim_memory();
     }
@@ -642,23 +810,18 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     }
     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
     if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
-    if (!dit_) {
-        dit_.emplace(m_, dit_k_, modulations_.get(), low_memory_, dit_retained_ ? &*dit_retained_ : nullptr);
-        sampler_.emplace(*dit_, m_);
+    if (!dit_ && precompute_modulations() && modulations_ && modulations_->empty()) {
+        Dit::precompute_modulations(m_, dit_k_, *modulations_,
+                                    Sampler::schedule(sampler_config_, sampler_config_.default_steps));
     }
+    build_dit();
     // Adaptive Low keeps the voice's speaker keys and values between requests: the same voice's prepare then
     // neither packs the speaker projections nor applies them. Keyed by a hash of the voice's condition, so a
     // different voice replaces them and never reads another's.
     uint64_t voice_hash = 0;
     const Dit::Prepared * speaker_kv = nullptr;
     if (adaptive() && reference && voice.tokens > 0) {
-        voice_hash = 1469598103934665603ull;
-        const auto * bytes = reinterpret_cast<const uint8_t *>(voice.speaker.data());
-        for (size_t i = 0; i < voice.speaker.size() * sizeof(float); i++) {
-            voice_hash ^= bytes[i];
-            voice_hash *= 1099511628211ull;
-        }
-        voice_hash ^= (uint64_t) voice.tokens;
+        voice_hash = hash_of(voice);
         if (speaker_kv_ && speaker_kv_->voice_hash == voice_hash) speaker_kv = &speaker_kv_->prepared;
     }
     const Dit::Prepared prepared = dit_->prepare(c, speaker_kv);
@@ -676,6 +839,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
         speaker_kv_ = std::move(kv);
     }
     out.text_seconds = seconds_since(t0);
+    if (release_condition_projections() && frees()) dit_->release_condition_projections();
 
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Sampling);
@@ -699,6 +863,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             reserve(modulation_bytes());
             if (speaker_kv_) reserve(speaker_kv_->bytes);
             reserve(condition_cache_bytes());
+            if (prepared_) reserve(prepared_->bytes());
             reserve(last_decoder_bytes_);
             trim_dit_subset(std::max<int64_t>(0, budget_cap_bytes() - reserved));
         } else {
@@ -741,7 +906,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     if (frees()) {
         if (adaptive()) {
             last_decoder_ = r.decoder;
-            trim_to_budget();
+            settle();
         } else {
             codec.release_buffers();
             codec_.reset();
@@ -749,6 +914,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             trim_memory();
         }
     }
+    ending.done();
     out.codec_seconds = seconds_since(t0);
     if (r.cancelled && r.cancelled()) return {};
     out.samples.resize((size_t) samples);

@@ -54,6 +54,10 @@ LengthLimits read_length_limits(const Gguf & m) {
     return l;
 }
 
+int shortest_frames(const LengthLimits & l, int sample_rate, int hop) {
+    return std::max(1, (int) std::ceil(l.min_seconds * sample_rate / (double) hop));
+}
+
 void check_length_options(const LengthLimits & l, const LengthOptions & o, bool continuation) {
     if (!(o.speed >= l.min_speed && o.speed <= l.max_speed)) {
         throw RequestError("out_of_range", "the speed is " + number(o.speed) + "; Irodori-TTS takes a speed from " + number(l.min_speed) + " to " +
@@ -103,7 +107,10 @@ Duration::Duration(const Gguf & model, const Kernels & kernels, bool lazy_condit
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
     limits_ = read_length_limits(m_);
-    min_frames_ = std::max(1, (int) std::ceil(limits_.min_seconds * sample_rate_ / (double) hop_));
+    // A low-memory predictor, built for each request: with --transpose-on-use its Q8_0 weights stay in the file's
+    // blocks and are released with it.
+    if (lazy_conditions_) linears_.read_q8_in_place();
+    min_frames_ = shortest_frames(limits_, sample_rate_, hop_);
     max_frames_ = std::max(1, (int) std::floor(limits_.max_seconds * sample_rate_ / (double) hop_));
     if (limits_.continued_max_seconds > 0) continued_max_frames_ = std::max(1, (int) std::floor(limits_.continued_max_seconds * sample_rate_ / (double) hop_));
 

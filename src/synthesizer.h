@@ -70,6 +70,13 @@ struct Request {
     std::vector<float> noise, speaker_draw;
     /** May be called on any thread. Once true, stop the request and discard its remaining samples. */
     std::function<bool()> cancelled;
+    /** Utterance-amount control (opt-in, segments.h): split the text so that each segment's predicted frames are about
+     * max_frames at most, or the frames target_peak_mib's calibration allows; 0 leaves the text whole. */
+    int max_frames = 0;
+    int target_peak_mib = 0;
+    int segment_pause_ms = 300;
+
+    bool limited() const { return max_frames > 0 || target_peak_mib > 0; }
 };
 
 /** Configures glibc malloc arenas/trimming for low-memory mode; call before spawning worker threads. */
@@ -83,7 +90,8 @@ void configure_low_memory_allocator();
 class Synthesizer {
 public:
     /** `kernels` the set, run f32 by the encoders and the duration predictor; the DiT and the codec at `p`. */
-    Synthesizer(const Gguf & model, const Kernels & kernels, const Precisions & p, bool low_memory = false);
+    Synthesizer(const Gguf & model, const Kernels & kernels, const Precisions & p, bool low_memory = false,
+                const std::shared_ptr<const WeightCache> & prepack = {}, bool parallel_pack = false);
 
     /**
      * A synthesizer that multiplies `base`'s packed weights and keeps its own buffers, caches and speaker encoder, so
@@ -120,6 +128,13 @@ public:
 
     /** Frees what low memory builds for a request, every thread's scratch and the allocator's free pages; nothing resident. */
     void release_stages();
+
+    /**
+     * release_stages() for the end of a request that may have failed or been cancelled, unless a Hold keeps the stages:
+     * where the release itself throws, everything retained is dropped instead, so that nothing half trimmed or over the
+     * budget is left for the next request.
+     */
+    void settle() noexcept;
 
     /**
      * Builds the stages a request will need before it comes: with low memory the duration predictor, the DiT and its
@@ -164,13 +179,16 @@ public:
 
     /** Trims what is retained to the idle budget now, a burst's stages included; the budget itself stays. */
     void release_to_budget();
-    /** Drops everything retained, the modulations and caches included; the budget itself stays. */
+    /** Drops everything retained, the modulations and caches included; resident, predict()'s preparation alone. The
+     * budget itself stays. */
     void release_all();
 
     struct Result {
         std::vector<float> samples;
         int frames = 0;
         int64_t tokens = 0;
+        bool prepared_hit = false;  // the text encode and duration prediction were reused from predict()
+        float predicted_frames = 0;
         double text_seconds = 0, sampling_seconds = 0, codec_seconds = 0;  // text_seconds through the DiT's prepare
         StageCounts stages;
     };
@@ -191,6 +209,38 @@ public:
      */
     Result synthesize(const Request & r, const Voice & voice, const Audio & send = nullptr);
 
+    /**
+     * Utterance-amount control: the text encode and duration prediction of `r` alone, without sampling or codec.
+     * The result is cached (one request) so a synthesize() of the same text, voice, caption, style and length
+     * options reuses it instead of recomputing. A prediction past the model's longest length is reported, not
+     * refused, so a caller can plan how to split it; synthesize() still refuses it whole. A length splitting cannot
+     * mend, under the shortest or past what an int holds, is refused as synthesize() refuses it.
+     *
+     * `keep` says for whom the preparation is made: for a later request, so that this one ends as any other does, with
+     * the idle budget trimmed, which may drop the preparation (cache_bytes is then 0); or for the request being planned,
+     * which goes on, and ends with drop_prepared().
+     */
+    enum class Keep { ForLater, WhilePlanning };
+    struct Prediction {
+        int64_t tokens = 0;
+        float predicted_frames = 0;  // the duration predictor's sum, before length options
+        int frames = 0;              // the length synthesize() would take (unclamped past the longest)
+        double seconds = 0;
+        std::vector<float> token_frames;
+        std::vector<std::pair<size_t, size_t>> token_spans;  // byte ranges in `normalized`
+        std::string normalized;
+        double predict_seconds = 0;
+        int64_t cache_bytes = 0;
+    };
+    Prediction predict(const Request & r, const Voice & voice, Keep keep = Keep::ForLater);
+    /** Drops predict()'s cached preparation (split planning holds the whole text's otherwise). */
+    void drop_prepared() { prepared_.reset(); }
+
+    /** Throws RequestError where the runtime does not take the length options of a request without preceding speech. */
+    void check_length(const LengthOptions & options) const { check_length_options(length_limits_, options, false); }
+    /** The frames of the shortest speech. */
+    int shortest() const { return shortest_frames(length_limits_, sample_rate_, codec_hop_); }
+
     /** Whether the model continues preceding speech (irodori-tts.prefix_condition). */
     bool continues() const { return continues_; }
 
@@ -198,6 +248,7 @@ public:
     const std::vector<std::string> & decoders() const { return decoders_; }
 
     bool low_memory() const { return low_memory_; }
+    bool parallel_pack() const { return parallel_pack_; }
     int sample_rate() const { return sample_rate_; }
     bool guided() const { return sampler_config_.flow == Flow::Rf; }
     bool fixed_steps() const { return sampler_config_.flow == Flow::Pdd; }
@@ -232,6 +283,25 @@ private:
     /** Whether a stage is freed once its part of a request is done: low memory with no Hold. */
     bool frees() const { return low_memory_ && holds_ == 0; }
 
+    /** Settles the synthesizer when a request leaves by an exception or a cancelled return, once done() is not called. */
+    class Ending {
+    public:
+        explicit Ending(Synthesizer & s) : s_(s) {}
+        ~Ending() { if (!done_ && s_.frees()) s_.settle(); }
+        Ending(const Ending &) = delete;
+        Ending & operator=(const Ending &) = delete;
+        void done() { done_ = true; }
+
+    private:
+        Synthesizer & s_;
+        bool done_ = false;
+    };
+
+    /** The DiT and its sampler where they are not built: both or, where either fails, neither. */
+    void build_dit();
+    /** Drops every stage and all that is retained, allocating nothing. */
+    void abandon() noexcept;
+
     /** The idle budget's strict account limit in bytes. */
     int64_t budget_cap_bytes() const;
     int64_t modulation_bytes() const;
@@ -245,8 +315,10 @@ private:
     const Kernels & k_;
     const Kernels dit_k_, codec_k_;
     bool low_memory_ = false;
+    bool parallel_pack_ = false;
     int holds_ = 0;
     double linger_ = 0;
+    std::shared_ptr<const WeightCache> prepack_;
     TextEncoder text_;
     mutable std::optional<LatentEncoder> speaker_;
     std::optional<LatentEncoder> prefix_;
@@ -267,6 +339,36 @@ private:
     // values (keyed by a hash of the voice's condition), and the last decoder's size, reserved while the DiT
     // subset is trimmed mid-request so the decoder, which outranks it, still fits.
     int idle_budget_mib_ = 0;
+    // All that the text encode and the duration prediction read, compared field by field: joined with a separator, a
+    // caption that held it met another request's caption and style (2026-12-23).
+    struct PreparedKey {
+        std::string text, caption, style;
+        uint64_t voice = 0;
+        int64_t voice_tokens = 0;
+        double seconds = 0, duration_scale = 1, speed = 1;
+        bool operator==(const PreparedKey & o) const {
+            return text == o.text && caption == o.caption && style == o.style && voice == o.voice && voice_tokens == o.voice_tokens &&
+                   seconds == o.seconds && duration_scale == o.duration_scale && speed == o.speed;
+        }
+    };
+    static PreparedKey prepared_key(const std::string & normalized, const std::string & caption, const std::string & style,
+                                    const Voice & voice, const LengthOptions & length);
+    // predict()'s one cached preparation: the text/caption/style states and the predicted sum. Small (tokens x dim
+    // floats); dropped by release_all() and by set_idle_budget(0).
+    struct PreparedText {
+        PreparedKey key;
+        std::vector<int32_t> ids;
+        std::vector<float> text, caption, style;
+        int64_t caption_tokens = 0, style_tokens = 0;
+        float predicted = 0;
+        Length taken;                 // duration_->length() at predict time, or the refusal it threw
+        std::string refusal_code, refusal_option, refusal_message;
+        int64_t bytes() const {
+            return (int64_t) (ids.size() * 4 + (text.size() + caption.size() + style.size()) * 4 + key.text.size() +
+                              key.caption.size() + key.style.size());
+        }
+    };
+    std::optional<PreparedText> prepared_;
     std::optional<Linears> dit_retained_;
     struct SpeakerKv {
         uint64_t voice_hash = 0;

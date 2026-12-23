@@ -12,6 +12,8 @@
 
 namespace irodori {
 
+class WeightCache;
+
 /** The codec's own decoder among the names a request chooses one by (codec_decoder). */
 inline constexpr char kOwnDecoder[] = "original";
 
@@ -24,7 +26,8 @@ std::vector<std::string> codec_decoders(const Gguf & model);
  */
 class Codec {
 public:
-    Codec(const Gguf & model, const Kernels & kernels, const std::string & decoder = kOwnDecoder);
+    Codec(const Gguf & model, const Kernels & kernels, const std::string & decoder = kOwnDecoder,
+          const WeightCache * cache = nullptr, bool parallel_pack = false);
     Codec(const Codec & other);
 
     /** Called with each stage's output, [T, C] time-major, for checks. */
@@ -55,7 +58,6 @@ private:
         std::vector<float> alpha, inv_alpha;
     };
 
-    void add_conv(const std::string & name, CodecConv::Use use = CodecConv::Use::Plain);
     void upsample(const CodecConv & up, const Snake & s, int64_t rate, const float * x, int64_t t, float * work, float * y) const;
     void add_snake(const std::string & name);
     const CodecConv & conv(const std::string & name) const;

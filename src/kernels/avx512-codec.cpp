@@ -25,7 +25,15 @@ void run_rows_out1(const Product & p, int64_t r_begin, int64_t r_end, const void
     std::vector<float> w_flat((size_t) p.n_terms * (size_t) padded, 0.0f);
     for (int j = 0; j < p.n_terms; j++) {
         float * dst = w_flat.data() + (size_t) j * (size_t) padded;
-        if (f == Format::Q8_0) {
+        if (f == Format::Q8_0 && w.file_q8) {
+            // The file's row 0, the bytes a packed panel's column 0 holds.
+            const auto * blocks = static_cast<const Q8Block *>(w.values);
+            const int64_t nb = w.in / kQ8Block;
+            for (int64_t b = 0; b < nb; b++) {
+                const float s = f16_to_f32(blocks[b].d);
+                for (int64_t i = 0; i < kQ8Block; i++) dst[b * kQ8Block + i] = s * blocks[b].q[i];
+            }
+        } else if (f == Format::Q8_0) {
             const auto * panels = static_cast<const Q8Panel *>(w.values);
             const int64_t nb = w.in / kQ8Block;
             for (int64_t b = 0; b < nb; b++) {

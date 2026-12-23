@@ -387,6 +387,19 @@ const std::pair<int, std::string> & defaults() {
 
 void set_threads(int n) { g_threads = n; }
 
+namespace {
+bool g_transpose_on_use = false;
+bool g_release_condition_projections = false;
+bool g_precompute_modulations = false;
+}
+
+void set_transpose_on_use(bool on) { g_transpose_on_use = on; }
+bool transpose_on_use() { return g_transpose_on_use; }
+void set_release_condition_projections(bool on) { g_release_condition_projections = on; }
+bool release_condition_projections() { return g_release_condition_projections; }
+void set_precompute_modulations(bool on) { g_precompute_modulations = on; }
+bool precompute_modulations() { return g_precompute_modulations; }
+
 int threads() {
     if (const int group = group_threads()) return group;
     return g_threads > 0 ? g_threads : defaults().first;

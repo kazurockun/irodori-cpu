@@ -35,6 +35,8 @@ struct LengthLimits {
 };
 
 LengthLimits read_length_limits(const Gguf & model);
+/** The frames of the shortest length, which a shorter prediction at the model's own rate is raised to. */
+int shortest_frames(const LengthLimits & limits, int sample_rate, int hop);
 void check_length_options(const LengthLimits & limits, const LengthOptions & options, bool continuation = false);
 
 /** The latent's frames, and the samples its audio is cut to before the cut where the latent goes flat. */

@@ -22,6 +22,9 @@ thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
 thread_local Scratch<float> t_scales[2];
 thread_local Scratch<float> t_pre_row;
+// A tile's Q8Panels of a weight left in the file's blocks (--transpose-on-use): in / 32 panels, 26 KiB at 768 inputs
+// and 104 KiB at 3072, kept for the thread as the rounded inputs are.
+thread_local Scratch<Q8Panel> t_q8_tile;
 
 namespace {
 
@@ -68,7 +71,8 @@ template <Format F> void tile(const Product & p, int64_t r0, int64_t nr, int64_t
 
 // On-the-fly Q8_0 dequantization in registers (no scratch tile expansion or F16 round-trip), specialized for R rows
 // so single-row (duration mod) and short-tail products avoid wasted FMAs.
-template <int R> void tile_q8(const Product & p, int64_t r0, int64_t nr, int64_t t) {
+// `panels` is tile t's in / 32 panels: the packed weight's own, or the thread's transposed copy of the file's blocks.
+template <int R> void tile_q8(const Product & p, int64_t r0, int64_t nr, int64_t t, const Q8Panel * panels) {
     const Packed & w = *p.w;
     const int64_t cols = std::min<int64_t>(kCols, w.out - t * kCols), nb = w.in / kQ8Block;
     const __mmask16 m0 = lanes(cols), m1 = lanes(cols - 16);
@@ -81,7 +85,6 @@ template <int R> void tile_q8(const Product & p, int64_t r0, int64_t nr, int64_t
     const float * xbase = static_cast<const float *>(p.terms[0].x);
     const float * xr[R];
     UNROLL for (int rr = 0; rr < R; rr++) xr[rr] = xbase + std::min(r0 + rr, p.rows - 1) * w.in;
-    const auto * panels = static_cast<const Q8Panel *>(w.values) + t * nb;
     for (int64_t j = 0; j < nb; j++) {
         const Q8Panel & panel = panels[j];
         const __m512 s0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(panel.d)));
@@ -120,13 +123,25 @@ void Products::run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64
         return;
     }
     if (f == Format::Q8_0) {
+        const Packed & w = *p.w;
+        const int64_t nb = w.in / kQ8Block;
         for (int64_t t = t_begin; t < t_end; t++) {
+            // A weight left in the file's blocks has tile t transposed here, by the same pack_q8_tile() as pack()'s,
+            // once for every row this job takes of it.
+            const Q8Panel * panels;
+            if (w.file_q8) {
+                Q8Panel * scratch = t_q8_tile.get(nb);
+                pack_q8_tile(static_cast<const Q8Block *>(w.values), nb, t, w.out, scratch);
+                panels = scratch;
+            } else {
+                panels = static_cast<const Q8Panel *>(w.values) + t * nb;
+            }
             for (int64_t r = r_begin; r < r_end; r += kRows) {
                 const int64_t nr = std::min(kRows, r_end - r);
-                if (nr == 1) tile_q8<1>(p, r, 1, t);
-                else if (nr <= 4) tile_q8<4>(p, r, nr, t);
-                else if (nr <= 8) tile_q8<8>(p, r, nr, t);
-                else tile_q8<kRows>(p, r, nr, t);
+                if (nr == 1) tile_q8<1>(p, r, 1, t, panels);
+                else if (nr <= 4) tile_q8<4>(p, r, nr, t, panels);
+                else if (nr <= 8) tile_q8<8>(p, r, nr, t, panels);
+                else tile_q8<kRows>(p, r, nr, t, panels);
             }
         }
         return;
@@ -235,6 +250,7 @@ void release_products_scratch() {
     for (auto & a : t_u8) a = {};
     for (auto & a : t_scales) a = {};
     t_pre_row = {};
+    t_q8_tile = {};
 }
 
 void Products::conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) const {

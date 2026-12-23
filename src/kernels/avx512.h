@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "kernels.h"
 #include "numeric.h"
@@ -52,6 +53,65 @@ struct Q8Panel {
     int8_t q[kQ8Block][kCols];
 };
 static_assert(sizeof(Q8Panel) == 1088, "a Q8Panel is 17 cache lines");
+
+// Transpose 16 rows of 32 int8 values (one Q8_0 block per output channel) into dst[32][32] at column offset col_off.
+inline void transpose_u8_16x32(const Q8Block * src, int64_t nb, int64_t j, int8_t (*dst)[kCols], int64_t col_off) {
+    __m256i v[16], a[16], b[16], c[16];
+    for (int r = 0; r < 16; r++) v[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src[r * nb + j].q));
+    for (int r = 0; r < 16; r += 2) {
+        a[r] = _mm256_unpacklo_epi8(v[r], v[r + 1]);
+        a[r + 1] = _mm256_unpackhi_epi8(v[r], v[r + 1]);
+    }
+    for (int g = 0; g < 16; g += 4) {
+        for (int k = 0; k < 2; k++) {
+            b[g + 2 * k] = _mm256_unpacklo_epi16(a[g + k], a[g + k + 2]);
+            b[g + 2 * k + 1] = _mm256_unpackhi_epi16(a[g + k], a[g + k + 2]);
+        }
+    }
+    for (int g = 0; g < 16; g += 8) {
+        for (int k = 0; k < 4; k++) {
+            c[g + 2 * k] = _mm256_unpacklo_epi32(b[g + k], b[g + k + 4]);
+            c[g + 2 * k + 1] = _mm256_unpackhi_epi32(b[g + k], b[g + k + 4]);
+        }
+    }
+    for (int m = 0; m < 8; m++) {
+        const __m256i lo = _mm256_unpacklo_epi64(c[m], c[m + 8]);
+        const __m256i hi = _mm256_unpackhi_epi64(c[m], c[m + 8]);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m] + col_off), _mm256_castsi256_si128(lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 16] + col_off), _mm256_extracti128_si256(lo, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 1] + col_off), _mm256_castsi256_si128(hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 17] + col_off), _mm256_extracti128_si256(hi, 1));
+    }
+}
+
+/**
+ * Tile `tile` of a Q8_0 linear layer's file blocks src[out][nb] as Q8Panel dst[nb]: the channels past `out` zero. The
+ * one writer of the panels' bytes, whether pack() lays out a whole layer once or the products transpose a tile into
+ * their scratch as they multiply it (--transpose-on-use), so that tile_q8 reads the same bytes either way.
+ */
+inline void pack_q8_tile(const Q8Block * src, int64_t nb, int64_t tile, int64_t out, Q8Panel * dst) {
+    const int64_t first = tile * kCols, cols = std::min(kCols, out - first);
+    if (cols < kCols) std::memset(dst, 0, (size_t) nb * sizeof(Q8Panel));
+    // Process 16 output rows at a time so hardware prefetchers track 16 sequential streams instead of 32.
+    for (int64_t off = 0; off < cols; off += 16) {
+        const int64_t n = std::min<int64_t>(16, cols - off);
+        const Q8Block * rows = src + (first + off) * nb;
+        if (n == 16) {
+            for (int64_t j = 0; j < nb; j++) {
+                for (int64_t o = 0; o < 16; o++) dst[j].d[off + o] = rows[o * nb + j].d;
+                transpose_u8_16x32(rows, nb, j, dst[j].q, off);
+            }
+        } else {
+            for (int64_t j = 0; j < nb; j++) {
+                for (int64_t o = 0; o < n; o++) {
+                    const Q8Block & b = rows[o * nb + j];
+                    dst[j].d[off + o] = b.d;
+                    for (int64_t i = 0; i < kQ8Block; i++) dst[j].q[i][off + o] = b.q[i];
+                }
+            }
+        }
+    }
+}
 
 inline int64_t tiles(int64_t out) { return (out + kCols - 1) / kCols; }
 inline int64_t tiles8(int64_t out) { return (out + kCols8 - 1) / kCols8; }

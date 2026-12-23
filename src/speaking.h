@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "synthesizer.h"
 
@@ -21,6 +22,17 @@ struct Spoken {
     uint64_t samples = 0;
     int requests = 0;
     bool cancelled = false;
+    // Utterance-amount control's plan, where the base request asked for it: the frame limit used, and each segment's
+    // frames as planned, at the request's scale and speed, and as spoken, without the pauses. Planned from its
+    // characters (`estimated`) or from its tokens' prediction. predicted_frames sums what was planned.
+    struct Segment {
+        float planned = 0;
+        int frames = 0;
+        bool estimated = false;
+    };
+    int max_frames = 0;
+    float predicted_frames = 0;
+    std::vector<Segment> segments;
 };
 
 /**
@@ -32,6 +44,10 @@ struct Spoken {
  * irodori-cpu skill's read-aloud.py joined them. Several requests in the voice `none` would each draw a voice of their
  * own, so they are refused, asking for a voice (ROADMAP.md 7). The first request continues the base's preceding
  * speech, and the later ones are spoken on their own. Stops once `base.cancelled` says so.
+ *
+ * With max_frames or target_peak_mib in `base` the text is spoken in segments of about that length instead, joined with
+ * segment_pause_ms. A failure may come after audio was sent, in either way of splitting: what was sent is then to be
+ * dropped.
  */
 Spoken speak_text(Synthesizer & synth, const Request & base, const std::string & text, const Voice & voice, bool voice_none, Split split,
                   const Synthesizer::Audio & send);

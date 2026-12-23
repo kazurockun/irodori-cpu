@@ -23,7 +23,21 @@ struct CodecConv {
     CodecConv() = default;
     /** A residual unit's conv1 runs through the DFT up to 384 channels, an upsampling of up to 768 through F(3, 2) where the set has it. */
     enum class Use { Plain, Residual, Upsampling };
-    CodecConv(const Gguf & model, const Kernels & kernels, const std::string & name, Use use = Use::Plain);
+    enum class Init { Pack, ShapeOnly };
+    CodecConv(const Gguf & model, const Kernels & kernels, const std::string & name, Use use = Use::Plain,
+              Init init = Init::Pack, bool parallel_pack = false);
+
+    /** Keeps per-thread temporary weight buffers alive across multiple CodecConv constructions and frees them on exit. */
+    class ScratchScope {
+    public:
+        explicit ScratchScope(bool active = true);
+        ~ScratchScope();
+        ScratchScope(const ScratchScope &) = delete;
+        ScratchScope & operator=(const ScratchScope &) = delete;
+
+    private:
+        bool active_ = false;
+    };
 
     /** The multiply-adds of t input frames. */
     double macs(int64_t t, int64_t dilation = 1) const;

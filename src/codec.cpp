@@ -10,6 +10,7 @@
 
 #include "parallel.h"
 #include "stages.h"
+#include "weight-cache.h"
 
 namespace irodori {
 
@@ -34,7 +35,8 @@ Codec::Codec(const Codec & other)
       sample_rate_(other.sample_rate_), reach_(other.reach_), rates_(other.rates_), split_block_(other.split_block_), halo_in_(other.halo_in_),
       weights_(other.weights_) {}
 
-Codec::Codec(const Gguf & model, const Kernels & kernels, const std::string & decoder)
+Codec::Codec(const Gguf & model, const Kernels & kernels, const std::string & decoder, const WeightCache * cache,
+             bool parallel_pack)
     : m_(model), k_(kernels), prefix_(decoder == kOwnDecoder ? "codec.dec." : "codec.distilled." + decoder + ".") {
     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
@@ -46,22 +48,36 @@ Codec::Codec(const Gguf & model, const Kernels & kernels, const std::string & de
         product *= r;
     }
     if (product != hop_) throw std::runtime_error("the decoder's rates do not multiply to its hop");
-    add_conv(prefix_ + "in_proj");
-    add_conv(prefix_ + "conv_in");
-    for (size_t b = 0; b < rates_.size(); b++) {
-        const std::string blk = prefix_ + "blk." + std::to_string(b);
-        add_snake(blk + ".snake");
-        add_conv(blk + ".up", CodecConv::Use::Upsampling);
-        for (int j = 0; j < kResidualUnits; j++) {
-            const std::string res = blk + ".res." + std::to_string(j);
-            add_snake(res + ".snake1");
-            add_conv(res + ".conv1", CodecConv::Use::Residual);
-            add_snake(res + ".snake2");
-            add_conv(res + ".conv2");
+    WeightCache::Convolutions layers;
+    {
+        CodecConv::ScratchScope scratch_scope(parallel_pack && !cache);
+        const auto add_conv = [&](const std::string & name, CodecConv::Use use = CodecConv::Use::Plain) {
+            if (cache) layers.emplace_back(name, use);
+            else weights_->convs.try_emplace(name, m_, k_, name, use, CodecConv::Init::Pack, parallel_pack);
+        };
+        add_conv(prefix_ + "in_proj");
+        add_conv(prefix_ + "conv_in");
+        for (size_t b = 0; b < rates_.size(); b++) {
+            const std::string blk = prefix_ + "blk." + std::to_string(b);
+            add_snake(blk + ".snake");
+            add_conv(blk + ".up", CodecConv::Use::Upsampling);
+            for (int j = 0; j < kResidualUnits; j++) {
+                const std::string res = blk + ".res." + std::to_string(j);
+                add_snake(res + ".snake1");
+                add_conv(res + ".conv1", CodecConv::Use::Residual);
+                add_snake(res + ".snake2");
+                add_conv(res + ".conv2");
+            }
+        }
+        add_snake(prefix_ + "out_snake");
+        add_conv(prefix_ + "conv_out");
+    }
+    if (cache && !cache->load_decoder(m_, k_, decoder, layers, weights_->convs)) {
+        CodecConv::ScratchScope scratch_scope(parallel_pack);
+        for (const auto & [name, use] : layers) {
+            weights_->convs.try_emplace(name, m_, k_, name, use, CodecConv::Init::Pack, parallel_pack);
         }
     }
-    add_snake(prefix_ + "out_snake");
-    add_conv(prefix_ + "conv_out");
 
     // From the last layer to the first, the samples beyond a frame's own that a layer's output depends on: a convolution
     // of width k and dilation d adds (k - 1) d / 2, and a transposed convolution of stride s, which gives each half of an
@@ -98,10 +114,6 @@ void Codec::add_snake(const std::string & name) {
     const Tensor & inv = m_.tensor(name + ".inv_alpha");
     const float * a = alpha.f32(), * ia = inv.f32();
     weights_->snakes.emplace(name, SnakeParams{{a, a + alpha.elements()}, {ia, ia + inv.elements()}});
-}
-
-void Codec::add_conv(const std::string & name, CodecConv::Use use) {
-    weights_->convs.emplace(name, CodecConv(m_, k_, name, use));
 }
 
 /** The snake of x[t, in], then the transposed convolution `up`, to y; `work` takes the snake where the products multiply float32. */

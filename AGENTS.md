@@ -131,7 +131,8 @@ the people who use Muse. Earlier versions of the model are not read.
   cut and the codec, which decodes only up to its reach past the cut and passes its samples on as they are decoded; with
   `--low-memory`, each stage built when it runs and freed after.
 - `src/speaking.*`: a request's text to the passes that speak it, one or, when it is too long, its sentences, of which
-  only the first continues a request's preceding speech.
+  only the first continues a request's preceding speech; or, with max_frames or target_peak_mib, to the segments that
+  `src/segments.*` plans, by characters for those spoken first and by the tokens' predicted frames for the rest.
 - `src/codec.*`'s other half, `src/encoder.*`: the codec's encoder to its posterior mean, a reference or the speech a
   continuation follows to its latent, of the latter only the last frames the request reads, on the kernels in f32.
   `src/wav.*`, `src/resample.*` (speech.cpp's kaiser_best resampling) and `src/loudness.*` (BS.1770 as audiotools
@@ -186,7 +187,11 @@ the people who use Muse. Earlier versions of the model are not read.
   `--parallel` and each `codec_decoder` of the file, `parallel-check` the thread groups,
   `stream-check.py` (on `stream-encode`) checks FLAC lossless and the 24 kHz PCM, `opus-check` decodes Opus with
   ffmpeg's own decoder and with libopus where ffmpeg has it, and measures its SNR, `audio-check` does so for MP3 and AAC (with lame and Apple's decoder where present), and
-  `sentences-check` the sentence boundaries. `say-snr.py` says one sentence with each kernel set and gives its SNR
+  `sentences-check` the sentence boundaries. `recovery-check` fails packs and allocations and checks
+  that the next request finds nothing broken, on layers alone or, given a model and a voice, on whole requests;
+  `prepack-check` that models differing in the middle alone share no prepacked group; `segments-check` the segments of a
+  limited request; `control-check.py` what the worker keeps between requests, its --linger and its limits.
+  `say-snr.py` says one sentence with each kernel set and gives its SNR
   against the plain kernels'. `isa-audit.py`, which CI runs on both Linux builds, fails a build in which a function the
   other code shares uses a kernel set's instructions.
 - `tools/gguf-dump`: a GGUF file's keys and tensors.

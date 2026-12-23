@@ -44,6 +44,24 @@ inline std::vector<std::vector<float>> weights(const Source & w) {
     return m;
 }
 
+/** One product's weights, [s * out][in], returning a pointer into w.data (for products 0 and 3) or buf. */
+inline const float * product_weights(const Source & w, int product, std::vector<float> & buf) {
+    if (w.type != DType::F32 || w.k % 2 != 0) throw std::logic_error("an upsampling's products are made of an even number of F32 taps");
+    const size_t n = (size_t) (w.in * w.out * (w.k / 2));
+    const float * u = static_cast<const float *>(w.data), * l = u + n;
+    if (product == 0) return l;
+    if (product == 3) return u;
+    buf.resize(n);
+    if (product == 1) {
+        for (size_t i = 0; i < n; i++) buf[i] = 0.5f * (u[i] + l[i]);
+    } else if (product == 2) {
+        for (size_t i = 0; i < n; i++) buf[i] = 0.5f * (u[i] - l[i]);
+    } else {
+        throw std::logic_error("upsample product index out of range");
+    }
+    return buf.data();
+}
+
 /** The fours of products of t input frames, whose t + 1 rows are cut by half a row at both ends. */
 inline int64_t fours(int64_t t) { return (t + kOutputs) / kOutputs; }
 

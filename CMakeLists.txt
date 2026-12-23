@@ -28,6 +28,7 @@ add_library(irodori STATIC
     src/unicode.cpp
     src/text-normalizer.cpp
     src/sentences.cpp
+    src/segments.cpp
     src/speaking.cpp
     src/tokenizer.cpp
     src/text-encoder.cpp
@@ -191,7 +192,7 @@ add_library(irodori-release STATIC tools/release.cpp tools/signature.cpp tools/p
 target_include_directories(irodori-release PUBLIC tools)
 target_compile_options(irodori-release PRIVATE -Wall -Wextra)
 
-add_executable(irodori-cpu tools/main.cpp tools/serve.cpp tools/worker.cpp tools/models.cpp tools/voice.cpp tools/update.cpp
+add_executable(irodori-cpu tools/main.cpp tools/serve.cpp tools/prepack.cpp tools/prepack-groups.cpp tools/worker.cpp tools/models.cpp tools/voice.cpp tools/update.cpp
     tools/http.cpp tools/server.cpp tools/speech-output.cpp)
 target_include_directories(irodori-cpu PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(irodori-cpu PRIVATE irodori irodori-release)
@@ -213,6 +214,13 @@ target_link_libraries(text-check PRIVATE irodori)
 
 add_executable(sentences-check tests/sentences-check.cpp)
 target_link_libraries(sentences-check PRIVATE irodori)
+add_executable(segments-check tests/segments-check.cpp)
+target_link_libraries(segments-check PRIVATE irodori)
+add_executable(recovery-check tests/recovery-check.cpp)
+target_link_libraries(recovery-check PRIVATE irodori)
+add_executable(prepack-check tests/prepack-check.cpp tools/prepack.cpp)
+target_include_directories(prepack-check PRIVATE ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(prepack-check PRIVATE irodori irodori-release)
 add_executable(parallel-check tests/parallel-check.cpp)
 target_link_libraries(parallel-check PRIVATE irodori)
 

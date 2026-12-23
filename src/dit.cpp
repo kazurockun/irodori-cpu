@@ -36,6 +36,69 @@ std::vector<float> timestep_embedding(float t, int64_t dim) {
 
 const char * const kSectionWeights[] = {"text", "text", "speaker", "speaker", "caption", "style", "prefix"};
 
+std::vector<float> condition_of(const Linears & linears, int64_t timestep_dim, bool meanflow, float t, float delta) {
+    auto mlp3 = [&](const std::string & p, std::vector<float> x) {
+        for (int i = 0; i < 3; i++) {
+            x = linears.apply(p + "." + std::to_string(i), x, 1);
+            if (i < 2) {
+                for (float & v : x) v = silu(v);
+            }
+        }
+        return x;
+    };
+    std::vector<float> c = mlp3("dit.cond", timestep_embedding(t, timestep_dim));
+    if (meanflow) {
+        const std::vector<float> d = mlp3("dit.delta_cond", timestep_embedding(delta, timestep_dim));
+        for (size_t i = 0; i < c.size(); i++) c[i] += d[i];
+    }
+    return c;
+}
+
+std::vector<Dit::Modulation> modulations_of(const Linears & linears, int64_t dim, int64_t layers, int64_t timestep_dim,
+                                            bool meanflow, float t, float delta) {
+    const std::vector<float> c = condition_of(linears, timestep_dim, meanflow, t, delta);
+    std::vector<Dit::Modulation> mods((size_t) layers);
+    auto part = [&](const std::string & p, int k) {
+        const std::vector<float> base(c.begin() + k * dim, c.begin() + (k + 1) * dim);
+        std::vector<float> x = base;
+        for (float & v : x) v = silu(v);
+        std::vector<float> out = linears.apply(p + ".up.weight", linears.apply(p + ".down", x, 1), 1);
+        for (int64_t i = 0; i < dim; i++) out[(size_t) i] += base[(size_t) i];
+        return out;
+    };
+    for (int64_t i = 0; i < layers; i++) {
+        const std::string b = "dit.blk." + std::to_string(i) + ".";
+        Dit::Modulation & m = mods[(size_t) i];
+        m.attn_shift = part(b + "attn_ada.shift", 0);
+        m.attn_scale = part(b + "attn_ada.scale", 1);
+        m.attn_gate = part(b + "attn_ada.gate", 2);
+        m.ffn_shift = part(b + "ffn_ada.shift", 0);
+        m.ffn_scale = part(b + "ffn_ada.scale", 1);
+        m.ffn_gate = part(b + "ffn_ada.gate", 2);
+        for (float & v : m.attn_gate) v = std::tanh(v);
+        for (float & v : m.ffn_gate) v = std::tanh(v);
+    }
+    return mods;
+}
+
+void add_modulation_layers(Linears & linears, int64_t layers, bool meanflow) {
+    for (int i = 0; i < 3; i++) {
+        linears.add("dit.cond." + std::to_string(i));
+        if (meanflow) linears.add("dit.delta_cond." + std::to_string(i));
+    }
+    for (int64_t i = 0; i < layers; i++) {
+        const std::string b = "dit.blk." + std::to_string(i) + ".";
+        for (const char * ada : {"attn_ada", "ffn_ada"}) {
+            for (const char * part : {"shift", "scale", "gate"}) {
+                const std::string p = b + ada + "." + part;
+                linears.add(p + ".down");
+                linears.add(p + ".up.weight", p + ".up.bias");
+            }
+        }
+    }
+}
+
+
 /** RoPE's angle of pair j of a head of `head_dim` at position `at`, as the DiT's table and the prefix's keys take it. */
 float rope_angle(float theta, int64_t j, int64_t head_dim, int64_t at) {
     return (float) at * std::pow(theta, -2.0f * (float) j / (float) head_dim);
@@ -51,8 +114,19 @@ Flow flow_of(const Gguf & m) {
     throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow, rf_velocity and pdd are supported");
 }
 
-Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool lazy_conditions, Linears * adopt)
-    : m_(model), k_(kernels), linears_(adopt ? *adopt : Linears(model, kernels, Linears::Use::EachStep)), cache_(cache),
+Tensor pdd_head(Tensor t, int steps, int i) {
+    if (steps <= 0 || i < 0 || i >= steps || t.ne.empty() || t.ne.back() % steps || t.bytes % steps)
+        throw std::runtime_error("invalid PDD head");
+    t.name += "." + std::to_string(i);
+    t.ne.back() /= steps;
+    t.bytes /= steps;
+    t.data = static_cast<const uint8_t *>(t.data) + i * t.bytes;
+    return t;
+}
+
+Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool lazy_conditions, Linears * adopt,
+         const std::shared_ptr<const WeightCache> & prepack)
+    : m_(model), k_(kernels), linears_(adopt ? *adopt : Linears(model, kernels, Linears::Use::EachStep, prepack)), cache_(cache),
       lazy_conditions_(lazy_conditions) {
     flow_ = flow_of(m_);
     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
@@ -75,16 +149,9 @@ Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool 
             b.ne.size() != 1 || b.ne[0] != w.ne[1]) {
             throw std::runtime_error("dit.out_proj must have one PDD head per step");
         }
-        auto head = [steps](Tensor t, int i) {
-            t.name += "." + std::to_string(i);
-            t.ne.back() /= steps;
-            t.bytes /= steps;
-            t.data = static_cast<const uint8_t *>(t.data) + i * t.bytes;
-            return t;
-        };
         for (int i = 0; i < steps; i++) {
-            const Tensor bias = head(b, i);
-            linears_.add(head(w, i), &bias);
+            const Tensor bias = pdd_head(b, steps, i);
+            linears_.add(pdd_head(w, steps, i), &bias);
         }
     } else {
         linears_.add("dit.out_proj.weight", "dit.out_proj.bias");
@@ -107,19 +174,14 @@ Dit::Dit(const Gguf & model, const Kernels & kernels, Modulations * cache, bool 
     linears_.add_norm("dit.out_norm");
 }
 
-void Dit::add_modulation(Linears & linears) const {
-    for (int i = 0; i < 3; i++) {
-        linears.add("dit.cond." + std::to_string(i));
-        if (meanflow()) linears.add("dit.delta_cond." + std::to_string(i));
-    }
+void Dit::add_modulation(Linears & linears) const { add_modulation_layers(linears, layers_, meanflow()); }
+
+void Dit::release_condition_projections() {
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
-        for (const char * ada : {"attn_ada", "ffn_ada"}) {
-            for (const char * part : {"shift", "scale", "gate"}) {
-                const std::string p = b + ada + "." + part;
-                linears.add(p + ".down");
-                linears.add(p + ".up.weight", p + ".up.bias");
-            }
+        for (const char * w : {"attn_k_text", "attn_v_text", "attn_k_speaker", "attn_v_speaker", "attn_k_caption",
+                               "attn_v_caption", "attn_k_style", "attn_v_style"}) {
+            if (linears_.has(b + w)) linears_.erase(b + w);
         }
     }
 }
@@ -129,29 +191,35 @@ void Dit::prepare_modulations(const std::vector<float> & times) {
     release_modulation();
 }
 
+void Dit::precompute_modulations(const Gguf & model, const Kernels & kernels, Modulations & cache,
+                                 const std::vector<float> & times) {
+    const bool meanflow = flow_of(model) == Flow::MeanFlow;
+    const int64_t dim = (int64_t) model.u64("irodori-tts.dit.dim");
+    const int64_t layers = (int64_t) model.u64("irodori-tts.dit.num_layers");
+    const int64_t timestep_dim = (int64_t) model.u64("irodori-tts.dit.timestep_dim");
+    Linears linears(model, kernels, Linears::Use::EachStep);
+    add_modulation_layers(linears, layers, meanflow);
+    for (size_t i = 0; i + 1 < times.size(); i++) {
+        const float t = times[i], delta = meanflow ? times[i] - times[i + 1] : 0;
+        if (!cache.count({t, delta})) {
+            cache.emplace(std::make_pair(t, delta), modulations_of(linears, dim, layers, timestep_dim, meanflow, t, delta));
+        }
+    }
+}
+
 const Linears & Dit::modulation_linears() const {
     if (!cache_) return linears_;
-    if (!mod_) add_modulation(mod_.emplace(m_, k_, Linears::Use::EachStep));
+    if (!mod_) {
+        // Kept once every layer is in it, as a set that lacks one would be taken for whole by the next request.
+        Linears whole(m_, k_, Linears::Use::EachStep);
+        add_modulation(whole);
+        mod_.emplace(std::move(whole));
+    }
     return *mod_;
 }
 
 std::vector<float> Dit::condition(float t, float delta) const {
-    const Linears & linears = modulation_linears();
-    auto mlp3 = [&](const std::string & p, std::vector<float> x) {
-        for (int i = 0; i < 3; i++) {
-            x = linears.apply(p + "." + std::to_string(i), x, 1);
-            if (i < 2) {
-                for (float & v : x) v = silu(v);
-            }
-        }
-        return x;
-    };
-    std::vector<float> c = mlp3("dit.cond", timestep_embedding(t, timestep_dim_));
-    if (meanflow()) {
-        const std::vector<float> d = mlp3("dit.delta_cond", timestep_embedding(delta, timestep_dim_));
-        for (size_t i = 0; i < c.size(); i++) c[i] += d[i];
-    }
-    return c;
+    return condition_of(modulation_linears(), timestep_dim_, meanflow(), t, delta);
 }
 
 const std::vector<Dit::Modulation> & Dit::modulation(float t, float delta) {
@@ -160,30 +228,7 @@ const std::vector<Dit::Modulation> & Dit::modulation(float t, float delta) {
     Modulations & cache = cache_ ? *cache_ : modulations_;
     const auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    const std::vector<float> c = condition(t, delta);
-    const Linears & linears = modulation_linears();
-    std::vector<Modulation> mods((size_t) layers_);
-    // Both AdaLN layers of a block split the same condition into shift, scale and gate, each through its own weights.
-    auto part = [&](const std::string & p, int k) {
-        const std::vector<float> base(c.begin() + k * dim_, c.begin() + (k + 1) * dim_);
-        std::vector<float> s = base;
-        for (float & v : s) v = silu(v);
-        std::vector<float> out = linears.apply(p + ".up.weight", linears.apply(p + ".down", s, 1), 1);
-        for (int64_t i = 0; i < dim_; i++) out[(size_t) i] += base[(size_t) i];
-        return out;
-    };
-    for (int64_t i = 0; i < layers_; i++) {
-        const std::string b = "dit.blk." + std::to_string(i) + ".";
-        Modulation & m = mods[(size_t) i];
-        m.attn_shift = part(b + "attn_ada.shift", 0);
-        m.attn_scale = part(b + "attn_ada.scale", 1);
-        m.attn_gate = part(b + "attn_ada.gate", 2);
-        m.ffn_shift = part(b + "ffn_ada.shift", 0);
-        m.ffn_scale = part(b + "ffn_ada.scale", 1);
-        m.ffn_gate = part(b + "ffn_ada.gate", 2);
-        for (float & v : m.attn_gate) v = std::tanh(v);
-        for (float & v : m.ffn_gate) v = std::tanh(v);
-    }
+    std::vector<Modulation> mods = modulations_of(modulation_linears(), dim_, layers_, timestep_dim_, meanflow(), t, delta);
     // A request's steps visit each time once; the map holds one sentence's, or with a cache (368 KiB a time on v5)
     // the times of the few schedules the requests take.
     if (cache.size() > (cache_ ? 32u : 256u)) cache.clear();
@@ -203,12 +248,13 @@ Dit::Prepared Dit::prepare(const Conditions & c, const Prepared * speaker_kv) {
     }
     p.target_start = c.target_start;
     if (c.prefix_tokens > 0 && !prefix_) {
-        prefix_.emplace(m_, k_, Linears::Use::EachStep);
+        Linears whole(m_, k_, Linears::Use::EachStep, linears_.cache());
         for (int64_t i = 0; i < layers_; i++) {
             const std::string b = "dit.blk." + std::to_string(i) + ".";
-            prefix_->add(b + "attn_k_prefix");
-            prefix_->add(b + "attn_v_prefix");
+            whole.add(b + "attn_k_prefix");
+            whole.add(b + "attn_v_prefix");
         }
+        prefix_.emplace(std::move(whole));
     }
     if (lazy_conditions_) {
         for (int s = 0; s < Prepared::Sections; s++) {

@@ -273,6 +273,53 @@ int main() {
                 }
                 ok = ok && same;
                 std::printf("q8_0  from Q8_0 linear_group 96 %s\n", same ? "ok     equal to separate calls" : "FAILED differs from separate calls");
+                if (fast.transposes_q8) {
+                    // --transpose-on-use: a Q8_0 layer left in the file's blocks (Packed::file_q8) gives the packed
+                    // layer's values bit for bit: tails, out=1, R=1 to 12, rows past 512 (the row-chunked partition,
+                    // which transposes a tile again for each chunk) and a group mixing the two.
+                    const auto in_place = [](const Weight & w) {
+                        Packed p;
+                        p.format = Format::Q8_0;
+                        p.in = w.source.in;
+                        p.out = w.source.out;
+                        p.k = 1;
+                        p.values = w.source.data;
+                        p.file_q8 = true;
+                        return p;
+                    };
+                    for (const Q8Shape & s : {Q8Shape{"tou linear", 1280, 200, 37}, Q8Shape{"tou tail", 96, 33, 13},
+                                              Q8Shape{"tou out1", 96, 1, 19}, Q8Shape{"tou r1", 768, 80, 1},
+                                              Q8Shape{"tou r7", 768, 80, 7}, Q8Shape{"tou 3072", 3072, 96, 40},
+                                              Q8Shape{"tou rows 600", 96, 200, 600}}) {
+                        Weight w = weight(DType::Q8_0, s.in, s.out, 1, g);
+                        Packed a;
+                        fast.pack(w.source, Format::Q8_0, a);
+                        const Packed b = in_place(w);
+                        std::vector<float> x((size_t) (s.t * s.in)), bias((size_t) s.out);
+                        for (float & v : x) v = unit(g);
+                        for (float & v : bias) v = 0.1f * unit(g);
+                        std::vector<float> ya((size_t) (s.t * s.out)), yb(ya.size());
+                        fast.conv1d(x.data(), s.t, a, bias.data(), 1, ya.data());
+                        fast.conv1d(x.data(), s.t, b, bias.data(), 1, yb.data());
+                        const bool pass = std::memcmp(ya.data(), yb.data(), ya.size() * sizeof(float)) == 0;
+                        ok = ok && pass;
+                        std::printf("q8_0  in the file's blocks %-14s %s\n", s.name, pass ? "ok     equal to packed" : "FAILED differs from packed");
+                    }
+                    std::vector<Packed> gf;
+                    for (int i = 0; i < 3; i++) gf.push_back(in_place(gw[(size_t) i]));
+                    std::vector<std::vector<float>> gy_file(3);
+                    for (int i = 0; i < 3; i++) {
+                        gy_file[i].resize(gy_group[i].size());
+                        louts[i] = {i == 1 ? &gp[i] : &gf[(size_t) i], gb[i].data(), gy_file[i].data()};
+                    }
+                    fast.linear_group(gx.data(), t, louts, 3, nullptr, nullptr);
+                    bool same_file = true;
+                    for (int i = 0; i < 3; i++) {
+                        same_file = same_file && std::memcmp(gy_file[i].data(), gy_group[i].data(), gy_file[i].size() * sizeof(float)) == 0;
+                    }
+                    ok = ok && same_file;
+                    std::printf("q8_0  in the file's blocks linear_group %s\n", same_file ? "ok     equal to packed" : "FAILED differs from packed");
+                }
             }
             for (DType type : {DType::F32, DType::F16, DType::Q8_0}) {
                 // in 96 and 1280 are whole blocks; 70 is not, as the speaker encoder's 1996 is not. 65 leaves an unpaired BF16

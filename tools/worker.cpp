@@ -112,8 +112,25 @@ void speak(Synthesizer & synth, const Job & job) {
         char times[160];
         std::snprintf(times, sizeof times, ",\"frames\":%d,\"text_seconds\":%.3f,\"sampling_seconds\":%.3f,\"codec_seconds\":%.3f", result.frames,
                       result.text_seconds, result.sampling_seconds, result.codec_seconds);
+        std::string plan;
+        if (spoken.max_frames > 0) {
+            char head[160];
+            std::snprintf(head, sizeof head, ",\"max_frames\":%d,\"predicted_frames\":%.2f,\"segments\":%zu,\"segment_frames\":[",
+                          spoken.max_frames, (double) spoken.predicted_frames, spoken.segments.size());
+            plan = head;
+            std::string frames, estimated;
+            for (const Spoken::Segment & s : spoken.segments) {
+                char item[48];
+                std::snprintf(item, sizeof item, "%s%.2f", frames.empty() ? "" : ",", (double) s.planned);
+                plan += item;
+                frames += (frames.empty() ? "" : ",") + std::to_string(s.frames);
+                estimated += std::string(estimated.empty() ? "" : ",") + (s.estimated ? "true" : "false");
+            }
+            plan += "],\"segment_actual_frames\":[" + frames + "],\"segment_estimated\":[" + estimated + "]";
+        }
+        if (result.prepared_hit) plan += ",\"prepared_hit\":true";
         write_line("{\"type\":\"end\",\"id\":" + json_string(job.id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(sent) +
-            ",\"stop\":\"complete\"" + times + stages_json(result.stages) + "}");
+            ",\"stop\":\"complete\"" + times + plan + stages_json(result.stages) + "}");
     } catch (const RequestError & e) {
         write_line(error_line(job.id, e.code, e.option, e.what()));
     } catch (const std::exception & e) {
@@ -202,15 +219,16 @@ private:
  */
 class Lines {
 public:
+    using Clock = std::chrono::steady_clock;
+
     /**
-     * The next line, or false at the end of stdin. With `wait`, `idle` is called once that long passes without a
-     * whole line, and the wait goes on without a limit.
+     * The next line, or false at the end of stdin. Past `deadline`, `expire` is called, which clears it, before any
+     * line is given, one already read included, and the wait goes on without a limit.
      */
-    bool next(std::string & line, std::optional<std::chrono::steady_clock::duration> wait, const std::function<void()> & idle) {
+    bool next(std::string & line, const std::optional<Clock::time_point> & deadline, const std::function<void()> & expire) {
         line.clear();
-        std::optional<std::chrono::steady_clock::time_point> deadline;
-        if (wait) deadline = std::chrono::steady_clock::now() + *wait;
         for (;;) {
+            if (deadline && Clock::now() >= *deadline) expire();
             const size_t end = pending_.find('\n', scanned_);
             if (end != std::string::npos) {
                 line.assign(pending_, 0, end);
@@ -228,7 +246,7 @@ public:
             }
             int timeout = -1;
             if (deadline) {
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now()).count();
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now()).count();
                 timeout = (int) std::min<long long>(std::max<long long>(left, 0), INT_MAX);
             }
             pollfd input{STDIN_FILENO, POLLIN, 0};
@@ -237,11 +255,7 @@ public:
                 if (errno == EINTR) continue;
                 throw std::runtime_error("cannot wait for a request on stdin");
             }
-            if (ready == 0) {
-                deadline.reset();
-                if (idle) idle();
-                continue;
-            }
+            if (ready == 0) continue;
             char bytes[65536];
             const ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
             if (n < 0) {
@@ -344,13 +358,28 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     std::map<std::string, Collecting> collecting;
     std::set<std::string> dropping;
     // With --linger and --parallel 1 the worker holds the stages a low-memory synthesizer builds from its first request,
-    // or a warm, until no line has come for that long; the lanes of --parallel each hold their own.
+    // or a warm, until that long after the last synthesis, warm or chunk: status and the other lines that use none of
+    // the stages do not put it off, or a monitor would keep them for good. The lanes of --parallel each hold their own.
     const bool lingers = synth.low_memory() && o.linger > 0 && !lanes;
     const auto linger = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(o.linger));
     std::optional<Synthesizer::Hold> lingering;
+    std::optional<Lines::Clock::time_point> held_until;
+    const auto let_go = [&] {
+        lingering.reset();
+        held_until.reset();
+    };
+    // Counts from now, for a Hold there is.
+    const auto put_off = [&] {
+        if (lingering) held_until = Lines::Clock::now() + linger;
+    };
+    const auto hold = [&] {
+        if (!lingers || lingering) return;
+        lingering.emplace(synth);
+        put_off();
+    };
     Lines lines;
     std::string line;
-    while (lines.next(line, lingering ? std::optional<std::chrono::steady_clock::duration>(linger) : std::nullopt, [&] { lingering.reset(); })) {
+    while (lines.next(line, held_until, let_go)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::string id;
         bool named = true;  // whether an error names the request, which a line under an id in flight does not
@@ -395,6 +424,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                     dropping.insert(id);
                     throw;
                 }
+                put_off();
                 continue;
             }
             if (collecting.count(id) && kind != "synthesize") {
@@ -435,7 +465,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                     if (scope != "budget" && scope != "full") {
                         throw RequestError("invalid_argument", "release scope is \"budget\" or \"full\"", "scope");
                     }
-                    lingering.reset();  // ends a burst, trimming to the budget; a full release then drops the rest
+                    let_go();  // ends a burst, trimming to the budget; a full release then drops the rest
                     if (scope == "full") synth.release_all();
                     else synth.release_to_budget();
                 } else {
@@ -469,15 +499,53 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                     else if (key != "type" && key != "id") throw RequestError("invalid_argument", "warm takes codec_decoder alone besides type and id", key);
                 }
                 const Request r = options.request("", values, 0);
-                if (lingers && !lingering) lingering.emplace(synth);
+                hold();
                 const auto t0 = std::chrono::steady_clock::now();
                 synth.warm(r.decoder);
+                put_off();
                 char took[48];
                 std::snprintf(took, sizeof took, ",\"seconds\":%.3f", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 write_line("{\"type\":\"end\",\"id\":" + json_string(id) + took + "}");
                 continue;
             }
-            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, warm, info, status, set_budget, release and cancel", "type");
+            if (kind == "predict") {
+                // Utterance-amount control: text encode + duration prediction alone, cached for a following
+                // synthesize of the same text. Token frames and spans let the caller price cut points.
+                if (lanes) throw RequestError("unsupported", "predict caches on the worker's one synthesizer; run the worker with --parallel 1", "type");
+                const JsonScalar * ptext = member("text");
+                if (!ptext || !std::holds_alternative<std::string>(*ptext)) throw RequestError("invalid_argument", "a prediction needs a text", "text");
+                Values values = defaults;
+                for (const auto & [key, value] : request) {
+                    if (key != "type" && key != "id" && key != "text") values[key] = value;
+                }
+                const auto pvoice = values.find("voice");
+                if (pvoice == values.end() || !std::holds_alternative<std::string>(pvoice->second)) {
+                    throw RequestError("invalid_argument", "a prediction needs a voice: none or one added", "voice");
+                }
+                const auto pfound = voices.find(std::get<std::string>(pvoice->second));
+                if (pfound == voices.end()) throw RequestError("invalid_argument", "no voice named " + std::get<std::string>(pvoice->second) + " was added", "voice");
+                const Request pr = options.request(std::get<std::string>(*ptext), values, 0);
+                const Synthesizer::Prediction pred = synth.predict(pr, pfound->second);
+                std::string frames = "[", spans = "[";
+                for (size_t i = 0; i < pred.token_frames.size(); i++) {
+                    char item[64];
+                    std::snprintf(item, sizeof item, "%s%.3f", i ? "," : "", (double) pred.token_frames[i]);
+                    frames += item;
+                    std::snprintf(item, sizeof item, "%s[%zu,%zu]", i ? "," : "", pred.token_spans[i].first, pred.token_spans[i].second);
+                    spans += item;
+                }
+                frames += "]";
+                spans += "]";
+                char head[256];
+                std::snprintf(head, sizeof head,
+                              ",\"tokens\":%lld,\"predicted_frames\":%.3f,\"frames\":%d,\"seconds\":%.3f,\"predict_seconds\":%.4f,\"cache_bytes\":%lld",
+                              (long long) pred.tokens, (double) pred.predicted_frames, pred.frames, pred.seconds,
+                              pred.predict_seconds, (long long) pred.cache_bytes);
+                write_line("{\"type\":\"end\",\"id\":" + json_string(id) + head + ",\"token_frames\":" + frames +
+                           ",\"token_spans\":" + spans + ",\"normalized\":" + json_string(pred.normalized) + "}");
+                continue;
+            }
+            if (kind != "synthesize") throw RequestError("unsupported", "this worker answers chunk, synthesize, predict, warm, info, status, set_budget, release and cancel", "type");
             // A synthesize ends the chunks under its id: the speech it continues, or a refused request's, which it frees.
             if (dropping.erase(id)) continue;
             std::optional<Collecting> chunks;
@@ -502,8 +570,16 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
             const JsonScalar * text = member("text");
             if (!text || !std::holds_alternative<std::string>(*text)) throw RequestError("invalid_argument", "a synthesis needs a text", "text");
             Values values = defaults;
+            int max_frames = 0, target_peak_mib = 0;
+            std::optional<int> segment_pause_ms;
             for (const auto & [key, value] : request) {
-                if (key != "type" && key != "id" && key != "text" && key != "sample_rate") values[key] = value;
+                if (key == "max_frames" || key == "target_peak_mib" || key == "segment_pause_ms") {
+                    const std::optional<int64_t> n = whole_number(value, 0);
+                    if (!n) throw RequestError("invalid_argument", "\"" + key + "\" is " + excerpt(value) + "; give a whole number from 0", key);
+                    if (key == "max_frames") max_frames = (int) *n;
+                    else if (key == "target_peak_mib") target_peak_mib = (int) *n;
+                    else segment_pause_ms = (int) *n;
+                } else if (key != "type" && key != "id" && key != "text" && key != "sample_rate") values[key] = value;
             }
             const auto voice = values.find("voice");
             if (voice == values.end() || !std::holds_alternative<std::string>(voice->second)) {
@@ -521,12 +597,28 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
                 preceding->sample_rate = sample_rate;
                 r.preceding = std::move(preceding);
             }
+            r.max_frames = max_frames;
+            r.target_peak_mib = target_peak_mib;
+            if (segment_pause_ms) {
+                if (!r.limited()) {
+                    throw RequestError("invalid_argument", "segment_pause_ms is the pause between the segments of max_frames or target_peak_mib; give one of them, or leave it out",
+                                       "segment_pause_ms");
+                }
+                r.segment_pause_ms = *segment_pause_ms;
+            }
+            if (r.limited() && lanes) {
+                throw RequestError("unsupported", "a frame limit holds down the peak of one synthesis at a time; run the worker with --parallel 1",
+                                   r.max_frames > 0 ? "max_frames" : "target_peak_mib");
+            }
             Job job{id, std::move(r), &found->second, found->first == "none"};
             if (lanes) {
                 lanes->push(std::move(job));
             } else {
-                if (lingers && !lingering) lingering.emplace(synth);
+                // A frame-limited request controls the peak, which a burst hold would defeat.
+                if (job.request.limited()) let_go();
+                else hold();
                 speak(synth, job);
+                put_off();
             }
         } catch (const RequestError & e) {
             write_line(error_line(named ? id : "", e.code, e.option, e.what()));

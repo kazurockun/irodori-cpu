@@ -2,6 +2,11 @@
 
 #include <cstring>
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 namespace {
 
 constexpr uint32_t kRound[64] = {
@@ -17,11 +22,46 @@ inline uint32_t rotr(uint32_t x, int n) {
     return (x >> n) | (x << (32 - n));
 }
 
-}  // namespace
+#if defined(__x86_64__)
+bool has_sha() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1) && __builtin_cpu_supports("sse4.1");
+}
 
-Sha256::Sha256() : state_{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19} {}
+/** The same rounds on the CPU's SHA instructions: a worker's prepack hashes a model file of 1.76 GB as it starts. */
+__attribute__((target("sha,sse4.1"))) void sha_blocks(uint32_t * state, const uint8_t * p, size_t n) {
+    const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
+    // The instructions take the state as ABEF and CDGH.
+    __m128i t = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *) state), 0xB1);
+    __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *) (state + 4)), 0x1B);
+    __m128i s0 = _mm_alignr_epi8(t, s1, 8);
+    s1 = _mm_blend_epi16(s1, t, 0xF0);
+    for (; n > 0; n--, p += 64) {
+        const __m128i before0 = s0, before1 = s1;
+        __m128i w[4];
+        for (int i = 0; i < 4; i++) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 16 * i)), swap);
+        for (int i = 0; i < 16; i++) {
+            __m128i & now = w[i % 4];
+            if (i >= 4) {
+                const __m128i & last = w[(i + 3) % 4];
+                const __m128i sum = _mm_add_epi32(_mm_sha256msg1_epu32(now, w[(i + 1) % 4]), _mm_alignr_epi8(last, w[(i + 2) % 4], 4));
+                now = _mm_sha256msg2_epu32(sum, last);
+            }
+            const __m128i k = _mm_add_epi32(now, _mm_loadu_si128((const __m128i *) (kRound + 4 * i)));
+            s1 = _mm_sha256rnds2_epu32(s1, s0, k);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32(k, 0x0E));
+        }
+        s0 = _mm_add_epi32(s0, before0);
+        s1 = _mm_add_epi32(s1, before1);
+    }
+    t = _mm_shuffle_epi32(s0, 0x1B);
+    s1 = _mm_shuffle_epi32(s1, 0xB1);
+    _mm_storeu_si128((__m128i *) state, _mm_blend_epi16(t, s1, 0xF0));
+    _mm_storeu_si128((__m128i *) (state + 4), _mm_alignr_epi8(s1, t, 8));
+}
+#endif
 
-void Sha256::block(const uint8_t * p) {
+void plain_block(uint32_t * state, const uint8_t * p) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) w[i] = (uint32_t) p[4 * i] << 24 | (uint32_t) p[4 * i + 1] << 16 | (uint32_t) p[4 * i + 2] << 8 | p[4 * i + 3];
     for (int i = 16; i < 64; i++) {
@@ -29,7 +69,7 @@ void Sha256::block(const uint8_t * p) {
         const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3], e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], h = state[7];
     for (int i = 0; i < 64; i++) {
         const uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + kRound[i] + w[i];
         const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
@@ -42,14 +82,26 @@ void Sha256::block(const uint8_t * p) {
         b = a;
         a = t1 + t2;
     }
-    state_[0] += a;
-    state_[1] += b;
-    state_[2] += c;
-    state_[3] += d;
-    state_[4] += e;
-    state_[5] += f;
-    state_[6] += g;
-    state_[7] += h;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+}  // namespace
+
+Sha256::Sha256() : state_{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19} {}
+
+void Sha256::blocks(const uint8_t * p, size_t n) {
+#if defined(__x86_64__)
+    static const bool sha = has_sha();
+    if (sha) return sha_blocks(state_, p, n);
+#endif
+    for (; n > 0; n--, p += 64) plain_block(state_, p);
 }
 
 void Sha256::update(const void * data, size_t size) {
@@ -62,10 +114,12 @@ void Sha256::update(const void * data, size_t size) {
         p += take;
         size -= take;
         if (buffered_ < 64) return;
-        block(buffer_);
+        blocks(buffer_, 1);
         buffered_ = 0;
     }
-    for (; size >= 64; p += 64, size -= 64) block(p);
+    blocks(p, size / 64);
+    p += size / 64 * 64;
+    size %= 64;
     std::memcpy(buffer_, p, size);
     buffered_ = size;
 }

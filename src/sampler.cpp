@@ -92,11 +92,13 @@ SamplerConfig read_sampler_config(const Gguf & m) {
     return cfg;
 }
 
-std::vector<float> Sampler::schedule(int steps, float sway) const {
+std::vector<float> Sampler::schedule(const SamplerConfig & cfg, int steps, float sway) {
     std::vector<float> t((size_t) steps + 1);
-    for (size_t i = 0; i < t.size(); i++) t[i] = sampler_time(config_, steps, sway, (int) i);
+    for (size_t i = 0; i < t.size(); i++) t[i] = sampler_time(cfg, steps, sway, (int) i);
     return t;
 }
+
+std::vector<float> Sampler::schedule(int steps, float sway) const { return schedule(config_, steps, sway); }
 
 Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit), config_(read_sampler_config(m)) {}
 

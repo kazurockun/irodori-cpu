@@ -1,6 +1,7 @@
 #include "linear.h"
 
 #include <stdexcept>
+#include <type_traits>
 
 #include "stages.h"
 
@@ -27,15 +28,32 @@ void Linears::add(const std::string & weight, const std::string & bias) {
 
 void Linears::add(const Tensor & w, const Tensor * bias) {
     if (w.ne.size() != 2) throw std::runtime_error(w.name + " is not [in, out]");
-    Layer & l = packed_->layers[w.name];
+    // Built apart and registered whole: has() and ensure() read a registered layer as a packed one, and the layers
+    // outlive an exception wherever a copy shares them (the idle budget's subset, a Hold's DiT).
+    static_assert(std::is_nothrow_move_assignable_v<Layer> && std::is_nothrow_move_constructible_v<Layer>);
+    Layer l;
     l.in = w.ne[0];
     l.out = w.ne[1];
     l.bias = bias ? to_f32(*bias) : std::vector<float>((size_t) l.out, 0.0f);
     if (bias && (int64_t) l.bias.size() != l.out) throw std::runtime_error(bias->name + " does not fit " + w.name);
     const bool once = use_ == Use::Once;
     const Format format = once && w.type == DType::Q8_0 ? Format::Q8_0 : format_for(once ? Precision::F32 : k_.precision, w.type, w.name);
-    k_.pack({w.type, w.data, l.in, l.out, 1}, format, l.w);
-    if (l.w.values != w.data) m_.release(w);
+    if (!once && cache_ && cache_->load(m_, k_, w, format, l.w)) {
+        // The cache's mapping is the layer's; the file's pages were not read.
+    } else if (in_place_q8_ && format == Format::Q8_0 && w.type == DType::Q8_0 && l.in % kQ8Block == 0) {
+        // Left in the file's blocks, transposed a tile at a time as the products read it; the file pages stay until
+        // the layers are dropped (~Shared).
+        l.w.format = Format::Q8_0;
+        l.w.in = l.in;
+        l.w.out = l.out;
+        l.w.k = 1;
+        l.w.values = w.data;
+        l.w.file_q8 = true;
+    } else {
+        k_.pack({w.type, w.data, l.in, l.out, 1}, format, l.w);
+        if (l.w.values != w.data) m_.release(w);
+    }
+    packed_->layers.insert_or_assign(w.name, std::move(l));
 }
 
 void Linears::add_norm(const std::string & name) {
@@ -86,14 +104,41 @@ void Linears::apply_group(const std::vector<float> & x, int64_t rows,
     k_.linear_group(x.data(), rows, outs.data(), (int) outs.size(), mod, work_ptr);
 }
 
+namespace {
+
+/** A layer left in the file's blocks holds its file pages while it is kept: the account charges them as its own. */
+int64_t file_q8_bytes(const Packed & w) {
+    return w.file_q8 ? w.out * (w.in / kQ8Block) * (int64_t) sizeof(Q8Block) : 0;
+}
+
+}  // namespace
+
+Linears::Shared::~Shared() {
+    for (const auto & [name, l] : layers) {
+        if (!l.w.file_q8) continue;
+        try {
+            model->release(model->tensor(name));
+        } catch (...) {
+            // A destructor does not throw; the pages stay mapped until the file is, as a plain set's do.
+        }
+    }
+}
+
+void Linears::erase(const std::string & weight) {
+    const auto it = packed_->layers.find(weight);
+    if (it == packed_->layers.end()) return;
+    if (it->second.w.file_q8) m_.release(m_.tensor(weight));
+    packed_->layers.erase(it);
+}
+
 int64_t Linears::bytes(const std::string & weight) const {
     const Layer & l = get(weight);
-    return packed_bytes(l.w) + (int64_t) l.bias.size() * 4;
+    return packed_bytes(l.w) + file_q8_bytes(l.w) + (int64_t) l.bias.size() * 4;
 }
 
 int64_t Linears::total_bytes() const {
     int64_t total = 0;
-    for (const auto & [name, l] : packed_->layers) total += packed_bytes(l.w) + (int64_t) l.bias.size() * 4;
+    for (const auto & [name, l] : packed_->layers) total += packed_bytes(l.w) + file_q8_bytes(l.w) + (int64_t) l.bias.size() * 4;
     for (const auto & [name, v] : packed_->norms) total += (int64_t) v.size() * 4;
     return total;
 }

@@ -1,4 +1,5 @@
 #include "server.h"
+#include "prepack.h"
 
 #include <algorithm>
 #include <atomic>
@@ -75,12 +76,13 @@ struct Model {
     Synthesizer & lane(int i) { return i == 0 ? synth : *lanes[(size_t) i - 1]; }
 
     Model(const std::string & argument, const CommandLine & o, const Kernels & kernels)
-        : file(model_file(argument)), synth(file, kernels, o.precision, o.low_memory), options(file, synth),
+        : file(model_file(argument)), synth(file, kernels, o.precision, o.low_memory, open_prepack(file, kernels, o), o.parallel_pack), options(file, synth),
           defaults(flag_values(o, options, true)), id(catalog_name(synth)) {
         if (synth.sample_rate() != 48000) throw std::runtime_error("serve takes a 48 kHz model");
         voices.emplace("none", Voice{});
         for (const auto & [name, path] : o.voices) voices.emplace(name, synth.load_voice(path));
         synth.release_speaker_encoder();
+        check_model_flags(o, synth);
         synth.set_linger(o.linger);  // a request's sentences keep the stages; the lanes copy it
         if (o.idle_budget_mib > 0) synth.set_idle_budget(o.idle_budget_mib);
         for (int i = 1; i < o.parallel; i++) lanes.push_back(std::make_unique<Synthesizer>(synth));

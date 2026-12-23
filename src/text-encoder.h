@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gguf.h"
@@ -33,6 +34,10 @@ public:
 
     /** The ids of `text` as it is, <s> first; throws, naming it as `what`, when there are more than `most`. */
     std::vector<int32_t> ids(const std::string & text, int64_t most, const std::string & what, const char * option = "text") const;
+
+    /** ids() and each id's byte range in `text`, for utterance-amount control's cut planning. */
+    Tokenizer::Encoded ids_and_spans(const std::string & text, int64_t most, const std::string & what,
+                                     const char * option = "text") const;
 
     /** Called with the backbone's hidden states [T, 768]: the embeddings, then each layer's output, the last normed. */
     using Hidden = std::function<void(int index, const std::vector<float> & x)>;

@@ -30,6 +30,7 @@
 #include "json.h"
 #include "options.h"
 #include "parallel.h"
+#include "prepack.h"
 #include "synthesizer.h"
 #include "wav.h"
 #include "worker.h"
@@ -91,6 +92,29 @@ CommandLine parse(int argc, char ** argv) {
         } else if (a == "--low-memory") {
             if (has_inline) throw std::runtime_error("--low-memory takes no value");
             o.low_memory = true;
+        } else if (a == "--parallel-pack" && std::string(argv[1]) != "options") {
+            if (has_inline) throw std::runtime_error("--parallel-pack takes no value");
+            o.parallel_pack = true;
+        } else if (a == "--transpose-on-use") {
+            if (has_inline) throw std::runtime_error("--transpose-on-use takes no value");
+            o.transpose_on_use = true;
+        } else if (a == "--release-condition-projections") {
+            if (has_inline) throw std::runtime_error("--release-condition-projections takes no value");
+            o.release_condition_projections = true;
+        } else if (a == "--precompute-modulations") {
+            if (has_inline) throw std::runtime_error("--precompute-modulations takes no value");
+            o.precompute_modulations = true;
+        } else if (a == "--prepack" && std::string(argv[1]) != "options") {
+            o.prepack = value();
+            if (o.prepack != "off" && o.prepack != "read" && o.prepack != "auto")
+                throw std::runtime_error("--prepack takes off, read or auto");
+        } else if (a == "--prepack-verify" && std::string(argv[1]) != "options") {
+            o.prepack_verify = value();
+            if (o.prepack_verify != "fast" && o.prepack_verify != "full")
+                throw std::runtime_error("--prepack-verify takes fast or full");
+        } else if (a == "--prepack-dir" && std::string(argv[1]) != "options") {
+            o.prepack_dir = value();
+            if (o.prepack_dir.empty()) throw std::runtime_error("--prepack-dir needs a directory");
         } else if (a == "--linger") {
             const std::string v = value();
             char * end = nullptr;
@@ -132,8 +156,28 @@ CommandLine parse(int argc, char ** argv) {
             throw std::runtime_error("unknown argument " + a);
         }
     }
+    if (o.prepack != "off") {
+        if (!o.low_memory) throw std::runtime_error("--prepack needs --low-memory or --idle-budget-mib");
+        if (o.prepack_dir.empty()) {
+            if (const char * dir = std::getenv("IRODORI_PREPACK_DIR")) o.prepack_dir = dir;
+        }
+        if (o.prepack_dir.empty() || o.prepack_dir.front() != '/')
+            throw std::runtime_error("--prepack needs an absolute --prepack-dir or IRODORI_PREPACK_DIR");
+    }
     if (o.idle_budget_mib > 0 && o.parallel > 1) {
         throw std::runtime_error("--idle-budget-mib keeps one synthesizer's retained share; run with --parallel 1");
+    }
+    if (o.transpose_on_use && !o.low_memory) {
+        throw std::runtime_error("--transpose-on-use changes how --low-memory builds its text and duration stages; give --low-memory or --idle-budget-mib too");
+    }
+    for (const auto & [set, name] : {std::pair<bool, const char *>{o.release_condition_projections, "--release-condition-projections"},
+                                     {o.precompute_modulations, "--precompute-modulations"}}) {
+        if (set && !o.low_memory) {
+            throw std::runtime_error(std::string(name) + " changes how --low-memory builds the DiT; give --low-memory or --idle-budget-mib too, or leave it out");
+        }
+    }
+    if (o.idle_budget_mib > 0 && !o.second_model.empty()) {
+        throw std::runtime_error("--idle-budget-mib is each model's own, so two models would keep twice that; serve one model with it");
     }
     if (o.linger > 0 && !o.low_memory) {
         throw std::runtime_error("--linger keeps the stages that --low-memory builds for each request; give --low-memory too, or leave out --linger");
@@ -142,6 +186,12 @@ CommandLine parse(int argc, char ** argv) {
 }
 
 }  // namespace
+
+void check_model_flags(const CommandLine & o, const Synthesizer & synth) {
+    if (o.precompute_modulations && synth.guided()) {
+        throw std::runtime_error("--precompute-modulations makes the modulations of a MeanFlow or PDD model's own steps, which v5-Small does not keep; leave it out");
+    }
+}
 
 Values flag_values(const CommandLine & o, const Options & options, bool defaults) {
     Values values;
@@ -210,6 +260,13 @@ int options_command(const CommandLine & o, const Options & options, const std::s
                 "  --linger SECONDS           with --low-memory, keeps the stages built for that long after a request\n"
                 "  --idle-budget-mib MIB      Adaptive Low: keeps the most useful packed weights between requests, up to\n"
                 "                             an idle RSS budget of MIB (implies --low-memory; --parallel 1)\n"
+                "  --transpose-on-use         with --low-memory, reads the text and duration stages' Q8_0 weights in the\n"
+                "                             file's blocks, transposed as they multiply, instead of packing them (AVX-512)\n"
+                "  --release-condition-projections\n"
+                "                             with --low-memory, drops the conditions' projections before the sampling\n"
+                "  --precompute-modulations   with --low-memory, makes the AdaLN modulations before the DiT is built\n"
+                "                             (MeanFlow and PDD)\n"
+                "  --parallel-pack            parallelizes CodecConv spectral and upsample weight packing across bins/products\n"
                 "  --add-voice NAME=FILE      a voice file the worker and serve take by NAME\n",
                 threads(), threads_reason().c_str(), precisions_name(run).c_str());
     return 0;
@@ -253,13 +310,19 @@ int serve(int argc, char ** argv) {
         // Before the threads start, so that they share one arena that gives its freed memory back.
         if (o.low_memory) configure_low_memory_allocator();
         if (o.threads > 0) set_threads(o.threads);
+        set_transpose_on_use(o.transpose_on_use);
+        set_release_condition_projections(o.release_condition_projections);
+        set_precompute_modulations(o.precompute_modulations);
         const char * why = nullptr;
         const Kernels kernels = select_kernels(o.precision, &why);
         const std::string lanes =
             o.parallel > 1 ? ", " + std::to_string(o.parallel) + " syntheses at once on " + std::to_string(lane_threads(o.parallel)) + " threads each" : "";
         if (command != "options") {
-            std::fprintf(stderr, "kernels: %s (%s), %s, %d threads (%s)%s%s\n", kernels.name, why, precisions_name(o.precision).c_str(), threads(),
-                         threads_reason().c_str(), lanes.c_str(), o.low_memory ? ", low-memory" : "");
+            // Where the set does not take a Q8_0 weight in the file's blocks, --transpose-on-use packs as without it.
+            const char * transposing = !o.transpose_on_use ? "" : kernels.transposes_q8 ? ", transpose-on-use" : ", transpose-on-use (not on this set: packed)";
+            std::fprintf(stderr, "kernels: %s (%s), %s, %d threads (%s)%s%s%s%s\n", kernels.name, why, precisions_name(o.precision).c_str(), threads(),
+                         threads_reason().c_str(), lanes.c_str(), o.low_memory ? ", low-memory" : "", transposing,
+                         o.parallel_pack ? ", parallel-pack" : "");
         }
         if (command == "serve") return run_server(o, kernels);
         const Gguf model(model_file(o.model));
@@ -268,7 +331,8 @@ int serve(int argc, char ** argv) {
             const Synthesizer synth(model, kernels, o.precision, true);
             return options_command(o, Options(model, synth), info_name(model, synth));
         }
-        Synthesizer synth(model, kernels, o.precision, o.low_memory);
+        Synthesizer synth(model, kernels, o.precision, o.low_memory, open_prepack(model, kernels, o), o.parallel_pack);
+        check_model_flags(o, synth);
         synth.set_linger(o.linger);
         if (o.idle_budget_mib > 0) synth.set_idle_budget(o.idle_budget_mib);
         const Options options(model, synth);
